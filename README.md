@@ -18,7 +18,8 @@ still need testing on real machines.
 Download from [Releases](../../releases), or from the latest run in
 [Actions](../../actions) (needs a GitHub login):
 
-- **Linux**: unpack `remote-work-linux-x64.tar.gz` and run `./remote-work`.
+- **Linux** (Ubuntu 24.04, Debian 13 or newer): unpack
+  `remote-work-linux-x64.tar.gz` and run `./remote-work`.
 - **Windows**: unpack `remote-work-windows-x64.zip` and open `Remote Work.exe`.
   The program is not signed, so SmartScreen warns: More info → Run anyway.
 - **macOS**: unpack `remote-work-macos-universal.zip`. The app is not notarized:

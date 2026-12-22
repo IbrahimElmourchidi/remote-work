@@ -26,8 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest supported Ubuntu, so the program also runs on older distributions.
-          - { name: linux-x64, os: ubuntu-22.04 }
+          # Screen capture needs a newer PipeWire than Ubuntu 22.04 has.
+          - { name: linux-x64, os: ubuntu-24.04 }
           - { name: windows-x64, os: windows-latest }
           - { name: macos-universal, os: macos-latest }
     defaults:
