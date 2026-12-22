@@ -7,11 +7,16 @@ microphone, at home or from anywhere.
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Screen, mouse, keyboard, messages, access from anywhere | yes (X11) | yes | yes |
-| Computer sound on the phone | yes | not yet | not yet |
-| Phone as microphone | yes | not yet | not yet |
+| Computer sound on the phone | yes | yes | yes, macOS 14.6 or newer |
+| Phone as microphone | yes | with [VB-Cable](https://vb-audio.com/Cable/) | with [BlackHole 2ch](https://existential.audio/blackhole/) |
 
-Developed and tested on Linux and Android. The Windows and macOS builds are new and
-still need testing on real machines.
+Developed and tested on Linux and Android. The Windows and macOS programs are built
+automatically, but nobody has tried them on a real machine yet: expect problems,
+and please report them.
+
+Windows and macOS let only a driver add a microphone, so there the phone needs a free
+virtual cable. After installing it, choose "CABLE Output" (Windows) or "BlackHole 2ch"
+(macOS) as the microphone in your apps. On Linux this happens by itself.
 
 ## Install
 
@@ -22,9 +27,9 @@ Download from [Releases](../../releases), or from the latest run in
   `remote-work-linux-x64.tar.gz` and run `./remote-work`.
 - **Windows**: unpack `remote-work-windows-x64.zip` and open `Remote Work.exe`.
   The program is not signed, so SmartScreen warns: More info → Run anyway.
-- **macOS**: unpack `remote-work-macos-universal.zip`. The app is not notarized:
-  after the first try, allow it in System Settings → Privacy & Security. Then allow
-  Remote Work under Screen Recording and Accessibility.
+- **macOS** (14.2 or newer): unpack `remote-work-macos-universal.zip`. The app is not
+  notarized: after the first try, allow it in System Settings → Privacy & Security. Then
+  allow Remote Work under Screen Recording and Accessibility.
 - **Android**: install `remote-work-android.apk`.
 
 Open the program on the computer and scan its QR code with the phone app (or tap
@@ -33,8 +38,16 @@ later it connects with one tap.
 
 ## Access from anywhere
 
-Uses [ngrok](https://ngrok.com). No domain name or router setup is needed: every
-ngrok account, free ones included, comes with a fixed address.
+Two services can carry the connection. Neither needs a domain name or router setup.
+
+| | [ngrok](https://ngrok.com) (recommended) | [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) |
+|---|---|---|
+| Account | free | none |
+| Address | always the same | a new one every time the program starts |
+| Data | 1 GB a month on the free plan | no limit mentioned in its documentation |
+| Meant for | daily use | testing, with no guarantee that it stays up |
+
+**ngrok**
 
 1. [Install ngrok](https://ngrok.com/download) and create a free account.
 2. In the Remote Work window, under "Access from anywhere", tick the box and
@@ -42,25 +55,40 @@ ngrok account, free ones included, comes with a fixed address.
 3. Connect the phone once at home (or scan the QR code again). It learns the
    address, and from then on tries the local network first and the internet second.
 
-Without a window: `NGROK_AUTHTOKEN=… remote-work --headless --remote`.
+**Cloudflare**
 
-**Data limits.** ngrok's free plan stops at 1 GB of data a month (December 2026;
-see [its limits](https://ngrok.com/docs/pricing-limits/free-plan-limits)). A still
-screen sends almost nothing; every change on it, including mouse movement, sends a
-new picture. Measured on one desktop:
+1. [Install cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/).
+2. Under "Access from anywhere", choose Cloudflare and tick the box.
+3. Connect the phone once at home. Do this again whenever the program was restarted,
+   because the address is new; until then the phone can't find the computer from outside.
 
-| Quality | One picture | 5 changes per second | 30 changes per second |
-|---|---|---|---|
-| Fast | 61 KB | 1.1 GB/hour | 6.6 GB/hour |
-| Balanced | 112 KB | 2.0 GB/hour | 12 GB/hour |
-| Sharp | 183 KB | 3.3 GB/hour | 20 GB/hour |
+Without a window: `NGROK_AUTHTOKEN=… remote-work --headless --remote`, or
+`remote-work --headless --remote=cloudflare`.
 
+When a connection drops, the phone reconnects by itself for about a minute.
+
+**Data limits.** ngrok's free plan stops at 1 GB of data a month (December 2026; see
+[its limits](https://ngrok.com/docs/pricing-limits/free-plan-limits)). Only the parts of
+the screen that change are sent, so the usage depends on what you do. Measured in Balanced
+quality on a 1920×1080 screen, at about 6 pictures per second:
+
+| On the screen | Data |
+|---|---|
+| Nothing changes | almost nothing |
+| Moving the mouse | under 0.01 GB/hour |
+| Typing | 0.02 GB/hour |
+| A video in a window, a fifth of the screen | 0.9 GB/hour |
+| Scrolling a page without stopping | 3.3 GB/hour |
+| Full-screen video | 3.2 GB/hour |
+
+A fast connection shows up to 30 pictures per second, which can use up to five times as
+much. One whole picture is about 61 KB in Fast, 112 KB in Balanced and 183 KB in Sharp.
 Computer sound adds 0.7 GB/hour while something is playing.
 
 **Security.** Only the phone connection is exposed, never the local tools. New
 phones can't pair over the internet with the PIN, only with the one-time key inside
-the QR code. Traffic is encrypted between the phone and ngrok, and between ngrok
-and the computer, but ngrok itself could read it. On the local network it is not
+the QR code. Traffic is encrypted between the phone and ngrok or Cloudflare, and between
+them and the computer, but the service itself could read it. On the local network it is not
 encrypted.
 
 ## Data usage
@@ -80,7 +108,7 @@ TCP/IP and TLS overhead, a few percent, is not included.
 
 ```
 crates/protocol   wire protocol shared by agent and app (JSON + binary over WebSocket)
-crates/agent      desktop agent (Rust): screen capture, input injection, pairing, mDNS, ngrok
+crates/agent      desktop agent (Rust): screen capture, input injection, pairing, mDNS, tunnels
 mobile/           phone app (Flutter): saved computers, LAN discovery, QR pairing, remote view
 ```
 
@@ -117,8 +145,10 @@ Every push builds all platforms; a version tag also prepares a draft release:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-To let phones update from one APK to the next, sign them all with the same key.
-Create it once and keep a backup, because it can't be replaced:
+Phones can update from one APK to the next only while all are signed with the same key.
+The builds here take it from the repository secrets `ANDROID_KEYSTORE_BASE64` and
+`ANDROID_KEYSTORE_PASSWORD`. Keep a backup of the key: it can't be replaced. For a
+fork, create your own:
 
 ```bash
 keytool -genkeypair -keystore release.jks -alias release -keyalg RSA -keysize 4096 -validity 10000
