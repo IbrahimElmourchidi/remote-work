@@ -80,61 +80,75 @@ class _HomeScreenState extends State<HomeScreen> {
   void _toast(String msg) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
 
-  Future<void> _openRemote(AgentConnection conn) async {
+  Future<void> _openRemote(AgentConnection conn, SavedDevice d) async {
     _inRemote = true;
     await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => RemoteScreen(conn: conn)),
+      MaterialPageRoute<void>(builder: (_) => RemoteScreen(conn: conn, reconnect: () => _connect(d))),
     );
     _inRemote = false;
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
   Future<void> _connectSaved(SavedDevice d) async {
-    final nearby = discovery.byId(d.id);
-    final endpoints = d.endpoints(nearby);
-
     AgentAuthException? authError;
     final conn = await _withProgress('Connecting to ${d.name}…', () async {
-      Object? lastError;
-      for (final endpoint in endpoints) {
-        try {
-          return await AgentConnection.auth(
-            endpoint,
-            deviceId: d.id,
-            token: d.token,
-            lanTimeout: d.lanTimeout(nearby),
-          );
-        } on AgentAuthException catch (e) {
-          authError = e;
-          rethrow;
-        } catch (e) {
-          lastError = e;
-        }
+      try {
+        return await _connect(d);
+      } on AgentAuthException catch (e) {
+        authError = e;
+        rethrow;
       }
-      throw lastError ?? 'unreachable';
     });
 
     if (conn == null) {
       if (authError?.unknownToken == true && mounted) {
         final again = await _confirm('Pair again?',
             '${d.name} does not recognize this phone anymore. Enter the PIN shown on the computer to pair again.');
-        if (again) _pairManually(host: endpoints.first.host, port: endpoints.first.port);
+        if (again) {
+          final e = d.endpoints(discovery.byId(d.id)).first;
+          _pairManually(host: e.host, port: e.port);
+        }
       }
       return;
     }
-    if (!conn.endpoint.secure) {
+    if (mounted) await _openRemote(conn, d);
+  }
+
+  /// Opens a session with a saved computer, wherever it can be reached, and
+  /// remembers what worked.
+  Future<AgentConnection> _connect(SavedDevice d) async {
+    final nearby = discovery.byId(d.id);
+    Object? lastError;
+    for (final endpoint in d.endpoints(nearby)) {
+      final AgentConnection conn;
+      try {
+        conn = await AgentConnection.auth(
+          endpoint,
+          deviceId: d.id,
+          token: d.token,
+          lanTimeout: d.lanTimeout(nearby),
+        );
+      } on AgentAuthException {
+        rethrow;
+      } catch (e) {
+        lastError = e;
+        continue;
+      }
+      if (!endpoint.secure) {
+        d
+          ..host = endpoint.host
+          ..port = endpoint.port;
+      }
       d
-        ..host = conn.endpoint.host
-        ..port = conn.endpoint.port;
+        ..name = conn.device.name
+        ..os = conn.device.os
+        ..publicHost = conn.device.publicHost
+        ..lastUsed = DateTime.now().millisecondsSinceEpoch;
+      conn.onPublicHost = (h) => store.setPublicHost(d, h);
+      await store.update(d);
+      return conn;
     }
-    d
-      ..name = conn.device.name
-      ..os = conn.device.os
-      ..publicHost = conn.device.publicHost
-      ..lastUsed = DateTime.now().millisecondsSinceEpoch;
-    conn.onPublicHost = (h) => store.setPublicHost(d, h);
-    await store.update(d);
-    if (mounted) await _openRemote(conn);
+    throw lastError ?? AgentUnreachableException('Could not reach ${d.name}.');
   }
 
   Future<void> _pair(PairingCode code) async {
@@ -162,7 +176,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await store.upsert(device);
     if (!mounted) return;
     _toast('${conn.device.name} saved');
-    await _openRemote(conn);
+    await _openRemote(conn, device);
   }
 
   // ------------------------------------------------------------- dialogs

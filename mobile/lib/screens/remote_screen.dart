@@ -9,6 +9,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/traffic.dart';
 import '../services/agent_connection.dart';
 import '../services/desktop_audio_player.dart';
+import '../services/frame_composer.dart';
 import '../services/mic_streamer.dart';
 import '../widgets/keys_sheet.dart';
 
@@ -37,17 +38,23 @@ void applyQuality(AgentConnection conn) {
 /// * Both: two-finger slide = scroll, two-finger tap = right click,
 ///   pinch = zoom the view.
 class RemoteScreen extends StatefulWidget {
-  const RemoteScreen({super.key, required this.conn});
+  const RemoteScreen({super.key, required this.conn, required this.reconnect});
   final AgentConnection conn;
+
+  /// Opens a new connection to the same computer after this one was lost.
+  final Future<AgentConnection> Function() reconnect;
 
   @override
   State<RemoteScreen> createState() => _RemoteScreenState();
 }
 
 class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver {
-  AgentConnection get conn => widget.conn;
+  /// Replaced when a lost connection comes back.
+  late AgentConnection conn = widget.conn;
+  bool _reconnecting = false;
 
-  ui.Image? _image;
+  final _composer = FrameComposer();
+  ui.Image? get _image => _composer.image;
   Offset _cursor = const Offset(-1, -1);
   ControlMode _mode = ControlMode.touch;
 
@@ -84,8 +91,8 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
 
   bool _toolbarVisible = true;
 
-  late final MicStreamer _mic = MicStreamer(conn);
-  late final DesktopAudioPlayer _sound = DesktopAudioPlayer(conn);
+  late MicStreamer _mic;
+  late DesktopAudioPlayer _sound;
 
   @override
   void initState() {
@@ -98,27 +105,98 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       _framesThisSecond = 0;
     });
     _textCtrl.addListener(_onTextChanged);
-    applyQuality(conn);
-    _sound.start(); // computer sound on by default, like a local session
-    conn.desktopAudioError.addListener(_onSoundError);
-    _pumpFrames();
-    conn.closed.then((_) {
-      if (!mounted) return;
-      final route = ModalRoute.of(context);
-      if (route == null || !route.isActive) return; // already leaving
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Disconnected')),
-      );
-      // Also closes an open sheet or menu, which `maybePop` would stop at.
+    _attach(sound: true); // computer sound on by default, like a local session
+  }
+
+  // ---------------------------------------------------------------- connection
+
+  /// Starts using [conn].
+  void _attach({required bool sound}) {
+    final c = conn;
+    _mic = MicStreamer(c);
+    _sound = DesktopAudioPlayer(c);
+    applyQuality(c);
+    c.desktopAudioError.addListener(_onSoundError);
+    if (sound) _sound.start();
+    _pumpFrames(c);
+    c.closed.then((_) => _onLost());
+  }
+
+  /// Mobile networks drop connections all the time: come back on our own,
+  /// with the same screen, sound and microphone as before.
+  Future<void> _onLost() async {
+    if (!mounted || _reconnecting) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return; // already leaving
+    // Sheets and menus belong to the old connection.
+    Navigator.of(context).popUntil((r) => r == route);
+
+    final old = conn;
+    final screen = old.activeMonitor.value;
+    // In the background they are stopped already; what they were is in *WasOn.
+    if (!_inBackground) {
+      _soundWasOn = _sound.active.value;
+      _micWasOn = _mic.active.value;
+    }
+    old.desktopAudioError.removeListener(_onSoundError);
+    final (mic, player) = (_mic, _sound);
+    setState(() => _reconnecting = true);
+    await mic.dispose();
+    await player.dispose();
+
+    AgentConnection? next;
+    Object? error;
+    for (var i = 0; i < _reconnectDelays.length && next == null; i++) {
+      await Future<void>.delayed(_reconnectDelays[i]);
+      // Nobody is looking, and a sleeping phone has no network: wait.
+      if (_inBackground) await (_resumed = Completer<void>()).future;
+      if (!mounted || !route.isActive) return;
+      try {
+        next = await widget.reconnect();
+      } on AgentAuthException catch (e) {
+        error = e; // forgotten on the computer: trying again won't help
+        break;
+      } catch (e) {
+        error = e;
+      }
+    }
+    if (!mounted || !route.isActive) {
+      next?.close();
+      return;
+    }
+    if (next == null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Disconnected. $error')));
       Navigator.of(context)
         ..popUntil((r) => r == route)
         ..pop();
+      return;
+    }
+    setState(() {
+      conn = next!;
+      _reconnecting = false;
     });
+    _attach(sound: _soundWasOn && !_inBackground);
+    if (screen != 0) conn.selectMonitor(screen);
+    if (_inBackground) {
+      conn.setBackground(true);
+    } else if (_micWasOn) {
+      _mic.start();
+    }
   }
+
+  static const _reconnectDelays = [
+    Duration(milliseconds: 300),
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+    Duration(seconds: 15),
+  ];
 
   // ---------------------------------------------------------------- background
 
   bool _inBackground = false;
+  Completer<void>? _resumed; // completed when the app is visible again
   bool _soundWasOn = false;
   bool _micWasOn = false;
 
@@ -129,6 +207,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     final background = state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
     if (background && !_inBackground) {
       _inBackground = true;
+      if (_reconnecting) return; // it waits for the app to come back
       conn.setBackground(true);
       _soundWasOn = _sound.active.value;
       _micWasOn = _mic.active.value;
@@ -136,6 +215,9 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       _mic.stop(); // Android stops background mic access anyway
     } else if (state == AppLifecycleState.resumed && _inBackground) {
       _inBackground = false;
+      _resumed?.complete();
+      _resumed = null;
+      if (_reconnecting) return;
       conn.setBackground(false);
       if (_soundWasOn) _sound.start();
       if (_micWasOn) _mic.start();
@@ -148,10 +230,12 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     _fpsTimer?.cancel();
     _textCtrl.dispose();
     _textFocus.dispose();
-    _image?.dispose();
-    _mic.dispose();
-    conn.desktopAudioError.removeListener(_onSoundError);
-    _sound.dispose();
+    _composer.dispose();
+    if (!_reconnecting) {
+      _mic.dispose();
+      conn.desktopAudioError.removeListener(_onSoundError);
+      _sound.dispose();
+    }
     conn.close();
     WakelockPlus.disable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -159,27 +243,20 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
   }
 
   /// Decodes frames one at a time and acks each after it's on screen.
-  Future<void> _pumpFrames() async {
-    await for (final f in conn.frames) {
+  Future<void> _pumpFrames(AgentConnection c) async {
+    await for (final f in c.frames) {
+      if (!identical(c, conn)) break; // left over from a lost connection
       try {
-        final codec = await ui.instantiateImageCodec(f.jpeg);
-        final fi = await codec.getNextFrame();
-        codec.dispose();
-        if (!mounted) {
-          fi.image.dispose();
-          break;
-        }
-        final old = _image;
-        setState(() {
-          _image = fi.image;
-          _cursor = Offset(f.cursorX, f.cursorY);
-        });
-        old?.dispose();
+        await _composer.apply(f);
+        if (!mounted) break;
+        setState(() => _cursor = Offset(f.cursorX, f.cursorY));
         _framesThisSecond++;
       } catch (e) {
         debugPrint('frame decode failed: $e');
+        if (!mounted) break;
+        applyQuality(c); // asks for a whole picture
       }
-      conn.ackFrame(f.id);
+      c.ackFrame(f.id);
     }
   }
 
@@ -498,8 +575,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
               );
             }),
           ),
-          if (_image == null)
-            const Center(child: CircularProgressIndicator()),
+          if (_image == null && !_reconnecting) const Center(child: CircularProgressIndicator()),
 
           // Off-screen text field that receives the phone keyboard.
           Positioned(
@@ -562,6 +638,28 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
               ),
             ),
           ),
+
+          // Covers everything: there is no connection to control anything with.
+          if (_reconnecting)
+            Positioned.fill(
+              child: ColoredBox(
+                color: Colors.black54,
+                child: Center(
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 18, 12, 18),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        const SizedBox.square(dimension: 22, child: CircularProgressIndicator(strokeWidth: 3)),
+                        const SizedBox(width: 16),
+                        const Text('Reconnecting…'),
+                        const SizedBox(width: 12),
+                        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Leave')),
+                      ]),
+                    ),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );

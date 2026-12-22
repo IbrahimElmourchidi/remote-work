@@ -26,7 +26,12 @@ void main() {
     expect(conn.newToken, isNotNull);
     var frames = 0;
     await for (final f in conn.frames) {
-      expect(f.jpeg.sublist(0, 2), [0xFF, 0xD8]);
+      // The first picture is whole; later ones may only hold what changed.
+      final jpegs = [?f.jpeg, for (final p in f.patches) p.jpeg];
+      if (frames == 0) expect(f.jpeg, isNotNull);
+      for (final jpeg in jpegs) {
+        expect(jpeg.sublist(0, 2), [0xFF, 0xD8]);
+      }
       conn.ackFrame(f.id);
       if (++frames == 5) break;
     }

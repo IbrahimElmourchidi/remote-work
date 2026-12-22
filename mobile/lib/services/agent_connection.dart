@@ -9,11 +9,29 @@ import 'package:web_socket_channel/io.dart';
 import '../models/device.dart';
 import '../models/traffic.dart';
 
-/// One video frame from the agent (see `crates/protocol` for the layout).
+/// A part of the picture that changed.
+typedef Patch = ({int x, int y, Uint8List jpeg});
+
+/// One video frame from the agent (see `crates/protocol` for the layout):
+/// a whole picture, or patches for the previous one.
 class Frame {
-  const Frame(this.id, this.jpeg, this.cursorX, this.cursorY);
+  const Frame(this.id, Uint8List this.jpeg, this.cursorX, this.cursorY)
+      : patches = const [],
+        width = 0,
+        height = 0;
+  const Frame.patch(this.id, this.patches, this.width, this.height, this.cursorX, this.cursorY) : jpeg = null;
+
   final int id;
-  final Uint8List jpeg;
+
+  /// The whole picture; null for a patch frame.
+  final Uint8List? jpeg;
+
+  /// Changed parts; empty when only the cursor moved.
+  final List<Patch> patches;
+
+  /// Size of the picture the patches belong to.
+  final int width;
+  final int height;
 
   /// Cursor position normalized to the active monitor; <0 when unknown.
   final double cursorX;
@@ -198,7 +216,12 @@ class AgentConnection {
       code = res.headers.value('ngrok-error-code');
       await res.drain<void>();
     } catch (_) {
-      return AgentUnreachableException('Could not reach the computer. Check that this phone is online.');
+      return AgentUnreachableException(
+        e.host.endsWith('.trycloudflare.com')
+            ? 'Could not reach the computer. If it was restarted, its internet address changed: '
+                'connect once on the same Wi-Fi to get the new one.'
+            : 'Could not reach the computer. Check that this phone is online.',
+      );
     } finally {
       client.close(force: true);
     }
@@ -292,7 +315,7 @@ class AgentConnection {
         monitors.value = (m['monitors'] as List)
             .map((e) => MonitorInfo.fromJson(e as Map<String, dynamic>))
             .toList();
-        activeMonitor.value = m['active'] as int? ?? 0;
+        if (!_screenPicked) activeMonitor.value = m['active'] as int? ?? 0;
       case 'traffic':
         traffic.value = Traffic.fromJson(m);
       case 'public_address':
@@ -315,14 +338,33 @@ class AgentConnection {
       if (b.length > 1) _desktopAudio.add(Uint8List.sublistView(b, 1));
       return;
     }
-    if (b.length < 13 || b[0] != 1) return;
+    final frame = parseFrame(b);
+    if (frame != null) _frames.add(frame);
+  }
+
+  @visibleForTesting
+  static Frame? parseFrame(Uint8List b) {
+    if (b.length < 13 || (b[0] != 1 && b[0] != 4)) return null;
     final bd = ByteData.sublistView(b);
-    _frames.add(Frame(
-      bd.getUint32(1, Endian.little),
-      Uint8List.sublistView(b, 13),
-      bd.getFloat32(5, Endian.little),
-      bd.getFloat32(9, Endian.little),
-    ));
+    final id = bd.getUint32(1, Endian.little);
+    final cx = bd.getFloat32(5, Endian.little), cy = bd.getFloat32(9, Endian.little);
+    if (b[0] == 1) return Frame(id, Uint8List.sublistView(b, 13), cx, cy);
+
+    if (b.length < 19) return null;
+    final patches = <Patch>[];
+    var at = 19;
+    for (var n = bd.getUint16(17, Endian.little); n > 0; n--) {
+      if (at + 8 > b.length) return null;
+      final start = at + 8, end = start + bd.getUint32(at + 4, Endian.little);
+      if (end > b.length) return null;
+      patches.add((
+        x: bd.getUint16(at, Endian.little),
+        y: bd.getUint16(at + 2, Endian.little),
+        jpeg: Uint8List.sublistView(b, start, end),
+      ));
+      at = end;
+    }
+    return Frame.patch(id, patches, bd.getUint16(13, Endian.little), bd.getUint16(15, Endian.little), cx, cy);
   }
 
   void _send(Map<String, dynamic> m) {
@@ -336,7 +378,11 @@ class AgentConnection {
   /// Value of [activeMonitor] while all screens are shown side by side.
   static const allMonitors = -1;
 
+  /// The computer's list of screens may arrive after the choice was made.
+  bool _screenPicked = false;
+
   void selectMonitor(int index) {
+    _screenPicked = true;
     activeMonitor.value = index;
     if (index == allMonitors) {
       _send({'t': 'show_all_monitors'});
@@ -365,7 +411,13 @@ class AgentConnection {
   }
 
   void setQuality({required int maxWidth, required int quality, required int maxFps}) =>
-      _send({'t': 'set_quality', 'max_width': maxWidth, 'quality': quality, 'max_fps': maxFps});
+      _send({
+        't': 'set_quality',
+        'max_width': maxWidth,
+        'quality': quality,
+        'max_fps': maxFps,
+        'patches': true,
+      });
 
   void _input(Map<String, dynamic> event) => _send({'t': 'input', 'event': event});
 
