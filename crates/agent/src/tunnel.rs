@@ -1,12 +1,15 @@
-//! Reaches this computer from outside the home network through ngrok.
+//! Reaches this computer from outside the home network through a tunnel
+//! service, by running its program and following its log:
 //!
-//! Runs the user's `ngrok` program (`ngrok http …`) and follows its JSON log.
-//! Every ngrok account, free ones included, has one fixed domain that is used
-//! automatically, so the address the phone saves keeps working.
+//! * ngrok (`ngrok http …`): needs a free account. Every account has one fixed
+//!   domain that is used automatically, so the address the phone saves keeps
+//!   working. The free plan stops at 1 GB of data a month.
+//! * Cloudflare quick tunnels (`cloudflared tunnel --url …`): no account, but
+//!   the address is new every time the program starts.
 //!
 //! The tunnel never points at the LAN port: it gets its own loopback listener
 //! that serves only `/ws` (see `server::internet_router`), because everything
-//! arriving through ngrok looks like it comes from this computer.
+//! arriving through it looks like it comes from this computer.
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -15,7 +18,31 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const DOWNLOAD_URL: &str = "https://ngrok.com/download";
+/// Which service carries the connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    #[default]
+    Ngrok,
+    Cloudflare,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Ngrok => "ngrok",
+            Provider::Cloudflare => "cloudflared",
+        }
+    }
+
+    pub fn download_url(self) -> &'static str {
+        match self {
+            Provider::Ngrok => "https://ngrok.com/download",
+            Provider::Cloudflare => "https://developers.cloudflare.com/tunnel/downloads/",
+        }
+    }
+}
+
 pub const TOKEN_URL: &str = "https://dashboard.ngrok.com/get-started/your-authtoken";
 pub const USAGE_URL: &str = "https://dashboard.ngrok.com/usage";
 
@@ -24,7 +51,7 @@ pub enum TunnelStatus {
     Off,
     Starting,
     Online { host: String },
-    /// Lost the connection to ngrok; retrying on its own.
+    /// Lost the connection to the service; retrying on its own.
     Reconnecting { reason: String },
     /// Needs the user to do something; not retried.
     Failed(Problem),
@@ -32,7 +59,7 @@ pub enum TunnelStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
-    NotInstalled,
+    NotInstalled(Provider),
     NeedsToken,
     BadToken,
     AddressInUse,
@@ -42,7 +69,7 @@ pub enum Problem {
 impl Problem {
     pub fn message(&self) -> String {
         match self {
-            Problem::NotInstalled => "ngrok is not installed on this computer.".into(),
+            Problem::NotInstalled(p) => format!("{} is not installed on this computer.", p.name()),
             Problem::NeedsToken => "Paste your ngrok authtoken below (a free account is enough).".into(),
             Problem::BadToken => "ngrok did not accept this authtoken. Copy it again from your ngrok dashboard.".into(),
             Problem::AddressInUse => "Your ngrok address is already in use by another ngrok program, on this \
@@ -53,7 +80,7 @@ impl Problem {
     }
 }
 
-/// A running tunnel; dropping it stops ngrok.
+/// A running tunnel; dropping it stops its program.
 pub struct Tunnel {
     /// Closing this channel tells the thread to stop.
     stop: Option<mpsc::Sender<()>>,
@@ -62,11 +89,12 @@ pub struct Tunnel {
 }
 
 pub struct Options {
+    pub provider: Provider,
     /// Loopback port to expose.
     pub port: u16,
-    /// `None` = use the token already saved in ngrok's own settings.
+    /// ngrok only. `None` = use the token already saved in ngrok's own settings.
     pub authtoken: Option<String>,
-    /// `None` = the account's own fixed domain.
+    /// ngrok only. `None` = the account's own fixed domain.
     pub domain: Option<String>,
 }
 
@@ -76,9 +104,9 @@ impl Tunnel {
         let child = Arc::new(Mutex::new(None));
         let slot = child.clone();
         let thread = std::thread::Builder::new()
-            .name("ngrok".into())
+            .name("tunnel".into())
             .spawn(move || supervise(opts, slot, stopped, on_status))
-            .expect("spawn ngrok thread");
+            .expect("spawn tunnel thread");
         Self { stop: Some(stop), child, thread: Some(thread) }
     }
 }
@@ -95,7 +123,7 @@ impl Drop for Tunnel {
     }
 }
 
-/// Keeps ngrok running until stopped or a problem only the user can solve.
+/// Keeps the program running until stopped or a problem only the user can solve.
 fn supervise(
     opts: Options,
     slot: Arc<Mutex<Option<Child>>>,
@@ -105,15 +133,18 @@ fn supervise(
     let is_stopped = || !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty));
     let mut delay = Duration::from_secs(2);
     loop {
-        let Some(exe) = find_ngrok() else {
-            on_status(TunnelStatus::Failed(Problem::NotInstalled));
+        let Some(exe) = find_program(opts.provider.name()) else {
+            on_status(TunnelStatus::Failed(Problem::NotInstalled(opts.provider)));
             return;
         };
         on_status(TunnelStatus::Starting);
         let started = Instant::now();
         let last_error = match command(&exe, &opts).spawn() {
             Ok(mut c) => {
-                let out = c.stdout.take().expect("piped stdout");
+                let log: Box<dyn std::io::Read> = match opts.provider {
+                    Provider::Ngrok => Box::new(c.stdout.take().expect("piped stdout")),
+                    Provider::Cloudflare => Box::new(c.stderr.take().expect("piped stderr")),
+                };
                 {
                     // Under the lock, so `drop` either sees the child or we see the stop.
                     let mut s = slot.lock().unwrap();
@@ -122,20 +153,20 @@ fn supervise(
                     }
                     *s = Some(c);
                 }
-                let error = follow_log(BufReader::new(out), &on_status);
+                let error = follow_log(BufReader::new(log), opts.provider, &on_status);
                 if let Some(mut c) = slot.lock().unwrap().take() {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
                 error
             }
-            Err(e) => Some(format!("Could not start ngrok: {e}")),
+            Err(e) => Some(format!("Could not start {}: {e}", opts.provider.name())),
         };
         if is_stopped() {
             return;
         }
-        let reason = last_error.unwrap_or_else(|| "ngrok stopped unexpectedly.".into());
-        tracing::warn!("ngrok: {reason}");
+        let reason = last_error.unwrap_or_else(|| format!("{} stopped unexpectedly.", opts.provider.name()));
+        tracing::warn!("{}: {reason}", opts.provider.name());
         if let Some(problem) = classify(&reason) {
             on_status(TunnelStatus::Failed(problem));
             return;
@@ -153,17 +184,26 @@ fn supervise(
 
 fn command(exe: &std::path::Path, opts: &Options) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.arg("http").arg(format!("http://127.0.0.1:{}", opts.port));
-    // `inspect` would keep copies of the traffic in ngrok's local web page.
-    cmd.args(["--inspect=false", "--log=stdout", "--log-format=json"]);
-    if let Some(d) = &opts.domain {
-        cmd.arg(format!("--url=https://{d}"));
+    let local = format!("http://127.0.0.1:{}", opts.port);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match opts.provider {
+        Provider::Ngrok => {
+            // `inspect` would keep copies of the traffic in ngrok's local web page.
+            cmd.arg("http").arg(local).args(["--inspect=false", "--log=stdout", "--log-format=json"]);
+            if let Some(d) = &opts.domain {
+                cmd.arg(format!("--url=https://{d}"));
+            }
+            if let Some(t) = &opts.authtoken {
+                // Through the environment: arguments are visible to every local user.
+                cmd.env("NGROK_AUTHTOKEN", t);
+            }
+            cmd.stdout(Stdio::piped());
+        }
+        Provider::Cloudflare => {
+            cmd.args(["tunnel", "--no-autoupdate", "--url"]).arg(local);
+            cmd.stderr(Stdio::piped());
+        }
     }
-    if let Some(t) = &opts.authtoken {
-        // Through the environment: arguments are visible to every local user.
-        cmd.env("NGROK_AUTHTOKEN", t);
-    }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -173,12 +213,18 @@ fn command(exe: &std::path::Path, opts: &Options) -> Command {
     cmd
 }
 
-/// Reads the log until ngrok exits; returns the last error it reported.
-fn follow_log(log: impl BufRead, on_status: &impl Fn(TunnelStatus)) -> Option<String> {
+/// Reads the log until the program exits; returns the last error it reported.
+fn follow_log(log: impl BufRead, provider: Provider, on_status: &impl Fn(TunnelStatus)) -> Option<String> {
     let mut last_error = None;
     let mut host: Option<String> = None;
     for line in log.lines().map_while(Result::ok) {
-        match parse_line(&line) {
+        let event = match provider {
+            Provider::Ngrok => parse_ngrok(&line),
+            Provider::Cloudflare => parse_cloudflared(&line),
+        };
+        match event {
+            // cloudflared names the address before the tunnel is up.
+            Some(Event::Address(h)) => host = Some(h),
             Some(Event::Started(h)) => {
                 tracing::info!("reachable from the internet at https://{h}");
                 last_error = None;
@@ -204,12 +250,13 @@ fn follow_log(log: impl BufRead, on_status: &impl Fn(TunnelStatus)) -> Option<St
 
 #[derive(Debug, PartialEq)]
 enum Event {
+    Address(String),
     Started(String),
     Connected,
     Error(String),
 }
 
-fn parse_line(line: &str) -> Option<Event> {
+fn parse_ngrok(line: &str) -> Option<Event> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let msg = v["msg"].as_str().unwrap_or("");
     match msg {
@@ -225,6 +272,26 @@ fn parse_line(line: &str) -> Option<Event> {
         return Some(Event::Error(err.trim().to_string()));
     }
     None
+}
+
+/// Lines look like `2026-12-22T10:00:00Z INF Registered tunnel connection connIndex=0 …`;
+/// the address stands alone in a box drawn with `|`.
+fn parse_cloudflared(line: &str) -> Option<Event> {
+    if line.contains("Registered tunnel connection") {
+        return Some(Event::Connected);
+    }
+    let address = line
+        .split(|c: char| c.is_whitespace() || c == '|')
+        .filter_map(host_of)
+        .find(|h| h.ends_with(".trycloudflare.com") && h != "api.trycloudflare.com");
+    if let Some(h) = address {
+        return Some(Event::Address(h));
+    }
+    if let Some((_, e)) = line.split_once(" ERR ") {
+        return Some(Event::Error(e.trim().to_string()));
+    }
+    // Errors that end the program are printed without a level.
+    line.trim_start().starts_with("failed to ").then(|| Event::Error(line.trim().to_string()))
 }
 
 /// "https://name.ngrok-free.app/x" → "name.ngrok-free.app"
@@ -252,8 +319,8 @@ fn first_line(s: &str) -> String {
 
 /// Looks in PATH, then in the usual install places: apps started from the
 /// desktop (especially on macOS) don't get the shell's PATH.
-pub fn find_ngrok() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "ngrok.exe" } else { "ngrok" };
+fn find_program(name: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let mut dirs: Vec<PathBuf> =
         std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if cfg!(windows) {
@@ -262,6 +329,8 @@ pub fn find_ngrok() -> Option<PathBuf> {
             dirs.push(local.join("Microsoft/WinGet/Links"));
         }
         dirs.push("C:/ProgramData/chocolatey/bin".into());
+        dirs.push("C:/Program Files (x86)/cloudflared".into());
+        dirs.push("C:/Program Files/cloudflared".into());
     } else {
         dirs.extend(["/usr/local/bin", "/opt/homebrew/bin", "/snap/bin", "/usr/bin"].map(PathBuf::from));
         if let Some(home) = dirs::home_dir() {
@@ -270,7 +339,7 @@ pub fn find_ngrok() -> Option<PathBuf> {
         }
     }
     // `symlink_metadata`: Windows Store aliases can't be opened with `metadata`.
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.symlink_metadata().is_ok_and(|m| !m.is_dir()))
+    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.symlink_metadata().is_ok_and(|m| !m.is_dir()))
 }
 
 /// Accepts the bare token or the whole `ngrok config add-authtoken …` command.
@@ -295,11 +364,11 @@ mod tests {
 
     #[test]
     fn reads_ngrok_log_lines() {
-        assert_eq!(parse_line(STARTED), Some(Event::Started("my-name.ngrok-free.app".into())));
-        assert_eq!(parse_line("not json"), None);
-        assert_eq!(parse_line(r#"{"lvl":"info","msg":"no configuration paths supplied"}"#), None);
-        assert_eq!(parse_line(r#"{"lvl":"eror","msg":"x","obj":"join","err":"one connection failed"}"#), None);
-        let Some(Event::Error(e)) = parse_line(NO_TOKEN) else { panic!() };
+        assert_eq!(parse_ngrok(STARTED), Some(Event::Started("my-name.ngrok-free.app".into())));
+        assert_eq!(parse_ngrok("not json"), None);
+        assert_eq!(parse_ngrok(r#"{"lvl":"info","msg":"no configuration paths supplied"}"#), None);
+        assert_eq!(parse_ngrok(r#"{"lvl":"eror","msg":"x","obj":"join","err":"one connection failed"}"#), None);
+        let Some(Event::Error(e)) = parse_ngrok(NO_TOKEN) else { panic!() };
         assert_eq!(classify(&e), Some(Problem::NeedsToken));
         assert!(first_line(&e).starts_with("This ngrok session"));
     }
@@ -318,13 +387,37 @@ mod tests {
         let back = r#"{"lvl":"info","msg":"client session established","obj":"tunnels.session"}"#;
         let seen = std::cell::RefCell::new(Vec::new());
         let log = [back, STARTED, lost, back].join("\n");
-        let last = follow_log(log.as_bytes(), &|s| seen.borrow_mut().push(s));
+        let last = follow_log(log.as_bytes(), Provider::Ngrok, &|s| seen.borrow_mut().push(s));
         let online = TunnelStatus::Online { host: "my-name.ngrok-free.app".into() };
         assert_eq!(last, None);
         assert_eq!(
             seen.into_inner(),
             [online.clone(), TunnelStatus::Reconnecting { reason: "read: connection reset".into() }, online]
         );
+    }
+
+    #[test]
+    fn follows_cloudflared() {
+        // Messages from the source of cloudflared 2026.12.2.
+        let log = "\
+2026-12-22T10:00:00Z INF Requesting new quick Tunnel on trycloudflare.com...
+2026-12-22T10:00:01Z INF |  Your quick Tunnel has been created! Visit it at:  |
+2026-12-22T10:00:01Z INF |  https://some-random-words.trycloudflare.com       |
+2026-12-22T10:00:02Z INF Registered tunnel connection connIndex=0 location=cai01 protocol=quic
+2026-12-22T10:05:00Z ERR Serve tunnel error error=\"timeout: no recent network activity\" connIndex=0
+2026-12-22T10:05:03Z INF Registered tunnel connection connIndex=0 location=cai01 protocol=quic";
+        let seen = std::cell::RefCell::new(Vec::new());
+        let last = follow_log(log.as_bytes(), Provider::Cloudflare, &|s| seen.borrow_mut().push(s));
+        let seen = seen.into_inner();
+        let online = TunnelStatus::Online { host: "some-random-words.trycloudflare.com".into() };
+        assert_eq!(last, None);
+        assert_eq!(seen.len(), 3);
+        assert_eq!((&seen[0], &seen[2]), (&online, &online));
+        assert!(matches!(&seen[1], TunnelStatus::Reconnecting { reason } if reason.starts_with("Serve tunnel error")));
+
+        let e = "failed to request quick Tunnel: Post \"https://api.trycloudflare.com/tunnel\": no such host";
+        assert!(matches!(parse_cloudflared(e), Some(Event::Error(_))));
+        assert_eq!(classify(e), None);
     }
 
     #[test]

@@ -4,11 +4,31 @@
 //! * Linux: a PipeWire / PulseAudio `module-pipe-source` fed through a FIFO.
 //!   While the phone mic is on it is the default input; the previous default
 //!   is restored afterwards.
-//! * Windows / macOS: not yet — needs a virtual audio driver (VB-Cable /
-//!   BlackHole) and is the next step.
+//! * Windows / macOS: only a driver can add a microphone, so the sound is
+//!   played into a free virtual cable (VB-Cable / BlackHole), and apps use the
+//!   other end of that cable as their microphone.
 
+#[cfg(target_os = "linux")]
 pub const SOURCE_PREFIX: &str = "remote_work_phone_mic";
+/// Name of the microphone to choose in other apps.
+#[cfg(target_os = "linux")]
 pub const DESCRIPTION: &str = "Phone microphone (Remote Work)";
+#[cfg(windows)]
+pub const DESCRIPTION: &str = "CABLE Output (VB-Audio Virtual Cable)";
+#[cfg(target_os = "macos")]
+pub const DESCRIPTION: &str = "BlackHole 2ch";
+
+/// Whether apps use the phone without choosing it as their microphone.
+pub const BECOMES_DEFAULT: bool = cfg!(target_os = "linux");
+
+/// Where to get the virtual cable, on systems that need one.
+pub const DRIVER_URL: Option<&str> = if cfg!(windows) {
+    Some("https://vb-audio.com/Cable/")
+} else if cfg!(target_os = "macos") {
+    Some("https://existential.audio/blackhole/")
+} else {
+    None
+};
 
 pub use imp::{cleanup_stale, VirtualMic};
 
@@ -228,22 +248,83 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    use crate::pcm::MicQueue;
+
+    /// The playback end of the virtual cable.
+    const CABLE: &str = if cfg!(windows) { "CABLE Input" } else { "BlackHole" };
+
+    fn cable() -> Result<cpal::Device, String> {
+        cpal::default_host()
+            .output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.description().is_ok_and(|d| d.name().contains(CABLE)))
+            .ok_or_else(|| {
+                if cfg!(windows) {
+                    "Install the free VB-Cable driver to use the phone as a microphone.".into()
+                } else {
+                    "Install the free BlackHole 2ch driver to use the phone as a microphone.".into()
+                }
+            })
+    }
+
     pub fn availability() -> Result<(), String> {
-        Err(if cfg!(windows) {
-            "Coming soon on Windows (uses the free VB-Cable driver).".into()
-        } else {
-            "Coming soon on macOS (uses the free BlackHole driver).".into()
-        })
+        cable().map(|_| ())
     }
 
     pub fn cleanup_stale() {}
 
-    pub struct VirtualMic;
+    pub struct VirtualMic {
+        queue: Arc<Mutex<MicQueue>>,
+        /// Dropping it ends the playback thread.
+        _stop: mpsc::Sender<()>,
+    }
 
     impl VirtualMic {
-        pub fn create(_tag: u64, _sample_rate: u32, _channels: u16) -> Result<Self, String> {
-            Err(availability().unwrap_err())
+        pub fn create(_tag: u64, sample_rate: u32, channels: u16) -> Result<Self, String> {
+            let queue = Arc::new(Mutex::new(MicQueue::new(sample_rate, channels)));
+            let (stop, stopped) = mpsc::channel::<()>();
+            let (ready, started) = mpsc::channel();
+            let source = queue.clone();
+            // Audio streams must stay on the thread that made them.
+            std::thread::Builder::new()
+                .name("virtual-mic".into())
+                .spawn(move || match play(source, sample_rate) {
+                    Ok(stream) => {
+                        let _ = ready.send(Ok(()));
+                        let _ = stopped.recv(); // until `stop` is dropped
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            started.recv().map_err(|_| "Could not open the virtual cable.".to_string())??;
+            tracing::info!("phone microphone plays into {CABLE}");
+            Ok(Self { queue, _stop: stop })
         }
-        pub fn write(&mut self, _pcm: &[u8]) {}
+
+        /// `pcm` is s16le in the format given to `create`.
+        pub fn write(&mut self, pcm: &[u8]) {
+            self.queue.lock().unwrap().push(pcm);
+        }
+    }
+
+    fn play(queue: Arc<Mutex<MicQueue>>, sample_rate: u32) -> Result<cpal::Stream, String> {
+        let config = cpal::StreamConfig { channels: 2, sample_rate, buffer_size: cpal::BufferSize::Default };
+        let stream = cable()?
+            .build_output_stream::<f32, _, _>(
+                config,
+                move |out, _| queue.lock().unwrap().fill_stereo(out),
+                |e| tracing::warn!("virtual microphone: {e}"),
+                None,
+            )
+            .map_err(|e| format!("Could not open the virtual cable: {e}"))?;
+        stream.play().map_err(|e| format!("Could not open the virtual cable: {e}"))?;
+        Ok(stream)
     }
 }

@@ -10,6 +10,7 @@ mod discovery;
 mod firewall;
 mod input;
 mod net;
+mod pcm;
 mod recorder;
 mod server;
 mod state;
@@ -24,7 +25,7 @@ use qrcode::QrCode;
 use crate::config::Config;
 use crate::controller::{Controller, ServerStatus};
 use crate::state::AppState;
-use crate::tunnel::TunnelStatus;
+use crate::tunnel::{Provider, TunnelStatus};
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -47,9 +48,21 @@ fn main() -> anyhow::Result<()> {
     virtual_mic::cleanup_stale();
     let ctl = Controller::new(rt, state);
     ctl.start();
-    // `--remote` turns internet access on for computers without a window.
-    if args.iter().any(|a| a == "--remote") {
-        ctl.set_remote_access(true)?;
+    // `--remote` / `--remote=cloudflare` turn internet access on for computers
+    // without a window.
+    if let Some(a) = args.iter().find(|a| *a == "--remote" || a.starts_with("--remote=")) {
+        let provider = match a.strip_prefix("--remote=") {
+            None => state_provider(&ctl),
+            Some("ngrok") => Provider::Ngrok,
+            Some("cloudflare") => Provider::Cloudflare,
+            Some(other) => anyhow::bail!("unknown service \"{other}\"; use ngrok or cloudflare"),
+        };
+        ctl.state.config.lock().unwrap().remote_access = true;
+        if provider == state_provider(&ctl) {
+            ctl.set_remote_access(true)?;
+        } else {
+            ctl.set_tunnel_provider(provider)?;
+        }
     } else {
         ctl.apply_remote_access();
     }
@@ -64,6 +77,10 @@ fn main() -> anyhow::Result<()> {
     let result = ui::run(ctl.clone());
     ctl.shutdown();
     result
+}
+
+fn state_provider(ctl: &Controller) -> Provider {
+    ctl.state.config.lock().unwrap().tunnel_provider
 }
 
 /// Ctrl+C, or the signal service managers send.
@@ -82,7 +99,7 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Gives ngrok a few seconds, so the printed QR code includes the internet address.
+/// Gives the tunnel a few seconds, so the printed QR code includes the internet address.
 fn wait_for_tunnel(ctl: &Controller) {
     for _ in 0..100 {
         if ctl.remote_status() != TunnelStatus::Starting {

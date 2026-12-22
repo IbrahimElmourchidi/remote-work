@@ -17,11 +17,13 @@
 	<key>CFBundleVersion</key>
 	<string>VERSION</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>12.3</string>
+	<string>14.2</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Remote Work lets your phone find and control this computer on your network.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Remote Work plays this computer's sound on your phone.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_remotework._tcp</string>

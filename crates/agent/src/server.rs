@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::capture::{self, Shared};
 use crate::input::InputCmd;
 use crate::recorder::{self, MicRecorder};
-use crate::desktop_audio::{self, DesktopAudio};
+use crate::desktop_audio::DesktopAudio;
 use crate::virtual_mic::VirtualMic;
 use crate::state::{AppState, MicStatus, PinCheck};
 use crate::traffic::{Conn, Traffic};
@@ -399,11 +399,9 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                     if desktop_audio.is_none() {
                         let reply = match DesktopAudio::start(sound_tx.clone()) {
                             Ok(a) => {
+                                let (sample_rate, channels) = a.format();
                                 desktop_audio = Some(a);
-                                ServerMsg::DesktopAudio {
-                                    sample_rate: desktop_audio::SAMPLE_RATE,
-                                    channels: desktop_audio::CHANNELS,
-                                }
+                                ServerMsg::DesktopAudio { sample_rate, channels }
                             }
                             Err(message) => ServerMsg::DesktopAudioError { message },
                         };
@@ -416,8 +414,9 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                     shared.force_frame.store(true, Ordering::Relaxed);
                     tracing::info!(%peer, "video {}", if video { "resumed" } else { "paused" });
                 }
-                ClientMsg::SetQuality { max_width, quality, max_fps } => {
-                    *shared.settings.lock().unwrap() = capture::StreamSettings { max_width, quality, max_fps };
+                ClientMsg::SetQuality { max_width, quality, max_fps, patches } => {
+                    *shared.settings.lock().unwrap() =
+                        capture::StreamSettings { max_width, quality, max_fps, patches };
                     shared.force_frame.store(true, Ordering::Relaxed);
                 }
                 ClientMsg::Ping { ts } => {

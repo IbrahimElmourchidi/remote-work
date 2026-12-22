@@ -30,3 +30,7 @@ xcap = "0.10.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux uses PipeWire / PulseAudio directly.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18.2"

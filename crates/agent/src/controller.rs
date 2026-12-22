@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use crate::diagnostics::Check;
 use crate::state::AppState;
 use crate::traffic::{Conn, CountingListener};
-use crate::tunnel::{Options, Problem, Tunnel, TunnelStatus};
+use crate::tunnel::{Options, Problem, Provider, Tunnel, TunnelStatus};
 
 #[derive(Debug, Clone)]
 pub enum ServerStatus {
@@ -168,6 +168,17 @@ impl Controller {
         Ok(())
     }
 
+    pub fn set_tunnel_provider(&self, provider: Provider) -> anyhow::Result<()> {
+        {
+            let mut cfg = self.state.config.lock().unwrap();
+            cfg.tunnel_provider = provider;
+            cfg.public_host = None; // the address belongs to the other service
+            cfg.save()?;
+        }
+        self.apply_remote_access();
+        Ok(())
+    }
+
     pub fn set_ngrok(&self, authtoken: Option<String>, domain: Option<String>) -> anyhow::Result<()> {
         {
             let mut cfg = self.state.config.lock().unwrap();
@@ -211,7 +222,12 @@ impl Controller {
         });
 
         let (state, status) = (self.state.clone(), self.remote_status.clone());
-        let opts = Options { port, authtoken: cfg.ngrok_authtoken, domain: cfg.ngrok_domain };
+        let opts = Options {
+            provider: cfg.tunnel_provider,
+            port,
+            authtoken: cfg.ngrok_authtoken,
+            domain: cfg.ngrok_domain,
+        };
         let tunnel = Tunnel::start(opts, move |s| {
             if let TunnelStatus::Online { host } = &s {
                 let mut cfg = state.config.lock().unwrap();

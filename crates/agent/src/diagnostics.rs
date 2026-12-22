@@ -20,6 +20,7 @@ pub enum Fix {
     RestartServer,
     #[allow(dead_code)] // used on macOS
     OpenSettings { label: &'static str, url: &'static str },
+    OpenLink { label: &'static str, url: &'static str },
 }
 
 impl Fix {
@@ -28,7 +29,7 @@ impl Fix {
             Fix::OpenFirewall { .. } => "Allow in firewall",
             Fix::UseFreePort => "Use a free port",
             Fix::RestartServer => "Restart",
-            Fix::OpenSettings { label, .. } => label,
+            Fix::OpenSettings { label, .. } | Fix::OpenLink { label, .. } => label,
         }
     }
 }
@@ -134,9 +135,19 @@ fn mic_check(ctl: &Controller) -> Check {
         Ok(()) => Check::new(
             T,
             Level::Ok,
-            format!("When you tap the mic in the app, \"{}\" becomes this computer's microphone.", crate::virtual_mic::DESCRIPTION),
+            if crate::virtual_mic::BECOMES_DEFAULT {
+                format!("When you tap the mic in the app, \"{}\" becomes this computer's microphone.", crate::virtual_mic::DESCRIPTION)
+            } else {
+                format!("Choose \"{}\" as the microphone in your apps.", crate::virtual_mic::DESCRIPTION)
+            },
         ),
-        Err(e) => Check::new(T, Level::Warning, e),
+        Err(e) => {
+            let c = Check::new(T, Level::Info, e);
+            match crate::virtual_mic::DRIVER_URL {
+                Some(url) => c.with_fix(Fix::OpenLink { label: "Get the driver", url }),
+                None => c,
+            }
+        }
     }
 }
 
@@ -213,6 +224,10 @@ pub fn apply(fix: &Fix, ctl: &Controller) -> Result<String, String> {
         Fix::OpenSettings { url, .. } => {
             std::process::Command::new("open").arg(url).spawn().map_err(|e| e.to_string())?;
             Ok("Settings opened. Enable Remote Work there, then restart the app.".into())
+        }
+        Fix::OpenLink { url, .. } => {
+            crate::ui::open_with_os(std::ffi::OsStr::new(url)).map_err(|e| e.to_string())?;
+            Ok("Opened in your browser. Restart this app after installing the driver.".into())
         }
     }
 }

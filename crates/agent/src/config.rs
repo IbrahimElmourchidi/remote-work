@@ -41,9 +41,11 @@ pub struct Config {
     /// Make the phone microphone an input device of this computer.
     #[serde(default = "default_true")]
     pub virtual_mic: bool,
-    /// Reachable from the internet through ngrok.
+    /// Reachable from the internet through a tunnel service.
     #[serde(default)]
     pub remote_access: bool,
+    #[serde(default)]
+    pub tunnel_provider: crate::tunnel::Provider,
     /// `None` = the token saved in ngrok's own settings, if any.
     #[serde(default)]
     pub ngrok_authtoken: Option<String>,
@@ -90,6 +92,7 @@ impl Config {
             record_mic: false,
             virtual_mic: true,
             remote_access: false,
+            tunnel_provider: Default::default(),
             ngrok_authtoken: None,
             ngrok_domain: None,
             public_host: None,

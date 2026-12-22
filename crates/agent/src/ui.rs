@@ -13,7 +13,7 @@ use qrcode::QrCode;
 use crate::controller::{Controller, ServerStatus};
 use crate::diagnostics::{self, Fix, Level};
 use crate::state::is_valid_pin;
-use crate::tunnel::{self, Problem, TunnelStatus};
+use crate::tunnel::{self, Problem, Provider, TunnelStatus};
 use protocol::human_bytes as human;
 
 const BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x18);
@@ -259,9 +259,23 @@ impl AgentApp {
                 self.toast(format!("Could not save: {e}"), false);
             }
             if !cfg.remote_access {
-                note(ui, "Works on mobile data and any Wi-Fi, through a free ngrok account. No domain name or router setup needed.", DIM);
+                note(ui, "Works on mobile data and any Wi-Fi. No domain name or router setup needed.", DIM);
                 return;
             }
+            let mut provider = cfg.tunnel_provider;
+            ui.radio_value(&mut provider, Provider::Ngrok, "ngrok: free account, the address never changes, 1 GB a month");
+            ui.radio_value(
+                &mut provider,
+                Provider::Cloudflare,
+                "Cloudflare: no account, new address every time this program starts",
+            );
+            if provider != cfg.tunnel_provider {
+                if let Err(e) = self.ctl.set_tunnel_provider(provider) {
+                    self.toast(format!("Could not save: {e}"), false);
+                }
+                return; // redrawn with the new service on the next frame
+            }
+            ui.add_space(4.0);
 
             let mut ask_token = false;
             match &status {
@@ -274,14 +288,17 @@ impl AgentApp {
                         }
                     });
                     note(ui, "Phones already paired learn this address the next time they connect at home.", DIM);
+                    if provider == Provider::Cloudflare {
+                        note(ui, "If this computer restarts while you are away, the phone can't find it until you are home again.", WARN);
+                    }
                 }
                 TunnelStatus::Reconnecting { reason } => note(ui, reason, DIM),
                 TunnelStatus::Failed(p) => {
                     note(ui, &p.message(), WARN);
                     ask_token = matches!(p, Problem::NeedsToken | Problem::BadToken);
                     ui.horizontal(|ui| {
-                        if *p == Problem::NotInstalled {
-                            ui.hyperlink_to("Get ngrok", tunnel::DOWNLOAD_URL);
+                        if let Problem::NotInstalled(p) = p {
+                            ui.hyperlink_to(format!("Get {}", p.name()), p.download_url());
                         }
                         if ask_token {
                             ui.hyperlink_to("Get your authtoken", tunnel::TOKEN_URL);
@@ -296,6 +313,9 @@ impl AgentApp {
                 self.token_row(ui, &cfg);
             }
 
+            if provider != Provider::Ngrok {
+                return;
+            }
             let month = self.ctl.state.usage.lock().unwrap().this_month();
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -580,8 +600,9 @@ impl AgentApp {
                 if m.as_system_mic {
                     ui.label(
                         RichText::new(format!(
-                            "✔ Apps on this computer hear it as \"{}\" (default input)",
-                            crate::virtual_mic::DESCRIPTION
+                            "✔ Apps on this computer hear it as \"{}\"{}",
+                            crate::virtual_mic::DESCRIPTION,
+                            if crate::virtual_mic::BECOMES_DEFAULT { " (default input)" } else { "; choose it in the app" }
                         ))
                         .color(OK),
                     );
@@ -895,15 +916,20 @@ fn level_meter(ui: &mut Ui, level: f32) {
 
 /// Opens a file or folder with the OS default app.
 fn open_path(path: &std::path::Path) {
+    if let Err(e) = open_with_os(path.as_os_str()) {
+        tracing::warn!("could not open {}: {e}", path.display());
+    }
+}
+
+/// `target` is a path or a web address.
+pub fn open_with_os(target: &std::ffi::OsStr) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     let cmd = "xdg-open";
     #[cfg(target_os = "macos")]
     let cmd = "open";
     #[cfg(windows)]
     let cmd = "explorer";
-    if let Err(e) = std::process::Command::new(cmd).arg(path).spawn() {
-        tracing::warn!("could not open {}: {e}", path.display());
-    }
+    std::process::Command::new(cmd).arg(target).spawn().map(|_| ())
 }
 
 fn duration(secs: u64) -> String {

@@ -12,6 +12,12 @@
 //!     in the format announced by the preceding `ClientMsg::AudioStart`.
 //!   - `BinKind::DesktopAudio` (server → client): `[0x03][PCM s16le interleaved…]`,
 //!     the computer's sound, in the format of `ServerMsg::DesktopAudio`.
+//!   - `BinKind::Patch` (server → client): only what changed since the last
+//!     picture, for clients that asked for it (`SetQuality::patches`):
+//!     `[0x04][u32 LE frame_id][f32 LE cursor_x][f32 LE cursor_y][u16 LE width][u16 LE height][u16 LE count]`
+//!     then `count` × `[u16 LE x][u16 LE y][u32 LE length][JPEG bytes…]`.
+//!     `width` × `height` is the size of the whole picture; no parts at all
+//!     means only the cursor moved. Acked with `FrameAck` like a full picture.
 //!
 //! All pointer coordinates are normalized (0..1) relative to the active
 //! monitor, so the client never needs to know the desktop resolution.
@@ -31,6 +37,7 @@ pub enum BinKind {
     Video = 1,
     Audio = 2,
     DesktopAudio = 3,
+    Patch = 4,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,7 +74,14 @@ pub enum ClientMsg {
     /// Start / stop receiving the computer's sound (binary `BinKind::DesktopAudio`).
     DesktopAudioStart,
     DesktopAudioStop,
-    SetQuality { max_width: u32, quality: u8, max_fps: u32 },
+    SetQuality {
+        max_width: u32,
+        quality: u8,
+        max_fps: u32,
+        /// The client understands `BinKind::Patch`.
+        #[serde(default)]
+        patches: bool,
+    },
     /// Pause / resume the video (e.g. app in background, to save data).
     SetStreaming { video: bool },
     Input { event: InputEvent },
