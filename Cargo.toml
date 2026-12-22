@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/protocol", "crates/agent"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# Image encoding is painfully slow unoptimized; keep deps fast even in debug builds.
+[profile.dev.package."*"]
+opt-level = 3

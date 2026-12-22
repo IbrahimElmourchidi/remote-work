@@ -1,0 +1,145 @@
+//! Persistent agent settings and the list of paired phones.
+//!
+//! Stored as JSON in the OS config dir:
+//! * Linux:   ~/.config/remote-work/agent.json
+//! * macOS:   ~/Library/Application Support/remote-work/agent.json
+//! * Windows: %APPDATA%\remote-work\agent.json
+//!
+//! Only a SHA-256 hash of each client token is stored, so reading this file
+//! does not let someone impersonate a paired phone.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedClient {
+    pub name: String,
+    pub token_sha256: String,
+    pub paired_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub device_id: String,
+    pub name: String,
+    pub port: u16,
+    #[serde(default)]
+    pub clients: Vec<PairedClient>,
+    /// When set, this PIN is used for every pairing instead of a random one.
+    #[serde(default)]
+    pub fixed_pin: Option<String>,
+    /// Port the user opened in the firewall through the app. Needed because
+    /// firewall rules (e.g. ufw's) can't be read without root.
+    #[serde(default)]
+    pub firewall_opened_port: Option<u16>,
+    /// Save the phone microphone stream to WAV files (for testing).
+    #[serde(default = "default_true")]
+    pub record_mic: bool,
+    /// Make the phone microphone an input device of this computer.
+    #[serde(default = "default_true")]
+    pub virtual_mic: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    pub fn path() -> anyhow::Result<PathBuf> {
+        // Override for development/tests, so they never touch the real settings.
+        if let Some(dir) = std::env::var_os("REMOTE_WORK_CONFIG_DIR") {
+            return Ok(PathBuf::from(dir).join("agent.json"));
+        }
+        let dir = dirs::config_dir().context("no config dir on this OS")?.join("remote-work");
+        Ok(dir.join("agent.json"))
+    }
+
+    pub fn load_or_create() -> anyhow::Result<Self> {
+        let path = Self::path()?;
+        if let Ok(bytes) = std::fs::read(&path) {
+            return serde_json::from_slice(&bytes)
+                .with_context(|| format!("corrupt config at {}", path.display()));
+        }
+        let name = hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "My Computer".into());
+        let cfg = Config {
+            device_id: random_hex(8),
+            name,
+            port: protocol::DEFAULT_PORT,
+            clients: Vec::new(),
+            fixed_pin: None,
+            firewall_opened_port: None,
+            record_mic: false,
+            virtual_mic: true,
+        };
+        cfg.save()?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Self::path()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        restrict_permissions(&tmp);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Registers a new phone and returns the token it must present next time.
+    pub fn add_client(&mut self, name: &str) -> String {
+        let token = random_hex(32);
+        self.clients.push(PairedClient {
+            name: name.chars().take(64).collect(),
+            token_sha256: sha256_hex(&token),
+            paired_at: now_secs(),
+        });
+        token
+    }
+
+    pub fn find_client(&self, token: &str) -> Option<&PairedClient> {
+        let h = sha256_hex(token);
+        self.clients.iter().find(|c| constant_time_eq(c.token_sha256.as_bytes(), h.as_bytes()))
+    }
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::fill(&mut buf[..]);
+    to_hex(&buf)
+}
+
+fn sha256_hex(s: &str) -> String {
+    to_hex(&Sha256::digest(s.as_bytes()))
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_: &std::path::Path) {}

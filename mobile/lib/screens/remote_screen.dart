@@ -1,0 +1,881 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+
+import '../services/agent_connection.dart';
+import '../services/desktop_audio_player.dart';
+import '../services/mic_streamer.dart';
+import '../widgets/keys_sheet.dart';
+
+enum ControlMode { touch, trackpad }
+
+/// Stream quality presets: (name, hint, max width, JPEG quality).
+const qualityPresets = [
+  ('Fast', 'Low data, mobile networks', 1024, 50),
+  ('Balanced', 'Recommended', 1600, 70),
+  ('Sharp', 'Best on Wi-Fi', 2560, 82),
+];
+int selectedQuality = 1; // kept for the whole app session
+
+void applyQuality(AgentConnection conn) {
+  final p = qualityPresets[selectedQuality];
+  conn.setQuality(maxWidth: p.$3, quality: p.$4, maxFps: 30);
+}
+
+/// Full-screen remote view.
+///
+/// Gestures
+/// * Touch mode: tap = click there, drag = drag with the left button,
+///   long-press = right click.
+/// * Trackpad mode: slide = move the cursor, tap = click at the cursor,
+///   long-press then slide = drag.
+/// * Both: two-finger slide = scroll, two-finger tap = right click,
+///   pinch = zoom the view.
+class RemoteScreen extends StatefulWidget {
+  const RemoteScreen({super.key, required this.conn});
+  final AgentConnection conn;
+
+  @override
+  State<RemoteScreen> createState() => _RemoteScreenState();
+}
+
+class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver {
+  AgentConnection get conn => widget.conn;
+
+  ui.Image? _image;
+  Offset _cursor = const Offset(-1, -1);
+  ControlMode _mode = ControlMode.touch;
+
+  // fps counter
+  int _framesThisSecond = 0;
+  int _fps = 0;
+  Timer? _fpsTimer;
+
+  // View transform: the rect the desktop image occupies on screen.
+  Size _viewport = Size.zero;
+  Rect? _zoomRect; // null = fit to screen
+
+  // Raw pointer bookkeeping (for two-finger tap detection).
+  int _activePointers = 0;
+  int _maxPointers = 0;
+  bool _movedFar = false;
+  DateTime _gestureStart = DateTime.now();
+  final Map<int, Offset> _downPos = {};
+
+  // Scale-gesture state.
+  bool _dragging = false;
+  bool _zooming = false;
+  double _zoomAtStart = 1;
+  Offset _dragOrigin = Offset.zero;
+  Offset _scrollAccum = Offset.zero;
+  Offset _lpLast = Offset.zero;
+  bool _lpDragging = false;
+
+  // Keyboard capture.
+  static const _sentinel = '  ';
+  final _textCtrl = TextEditingController(text: _sentinel);
+  final _textFocus = FocusNode();
+  bool _keyboardOpen = false;
+
+  bool _toolbarVisible = true;
+
+  late final MicStreamer _mic = MicStreamer(conn);
+  late final DesktopAudioPlayer _sound = DesktopAudioPlayer(conn);
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WakelockPlus.enable();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _fps = _framesThisSecond);
+      _framesThisSecond = 0;
+    });
+    _textCtrl.addListener(_onTextChanged);
+    applyQuality(conn);
+    _sound.start(); // computer sound on by default, like a local session
+    conn.desktopAudioError.addListener(_onSoundError);
+    _pumpFrames();
+    conn.closed.then((_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Disconnected')),
+        );
+        Navigator.of(context).maybePop();
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- background
+
+  bool _inBackground = false;
+  bool _soundWasOn = false;
+  bool _micWasOn = false;
+
+  /// In the background nothing is shown or heard, so stop video, sound and
+  /// pings to save data; the connection stays open for an instant resume.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final background = state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
+    if (background && !_inBackground) {
+      _inBackground = true;
+      conn.setBackground(true);
+      _soundWasOn = _sound.active.value;
+      _micWasOn = _mic.active.value;
+      _sound.stop();
+      _mic.stop(); // Android stops background mic access anyway
+    } else if (state == AppLifecycleState.resumed && _inBackground) {
+      _inBackground = false;
+      conn.setBackground(false);
+      if (_soundWasOn) _sound.start();
+      if (_micWasOn) _mic.start();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _fpsTimer?.cancel();
+    _textCtrl.dispose();
+    _textFocus.dispose();
+    _image?.dispose();
+    _mic.dispose();
+    conn.desktopAudioError.removeListener(_onSoundError);
+    _sound.dispose();
+    conn.close();
+    WakelockPlus.disable();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    super.dispose();
+  }
+
+  /// Decodes frames one at a time and acks each after it's on screen.
+  Future<void> _pumpFrames() async {
+    await for (final f in conn.frames) {
+      try {
+        final codec = await ui.instantiateImageCodec(f.jpeg);
+        final fi = await codec.getNextFrame();
+        codec.dispose();
+        if (!mounted) {
+          fi.image.dispose();
+          break;
+        }
+        final old = _image;
+        setState(() {
+          _image = fi.image;
+          _cursor = Offset(f.cursorX, f.cursorY);
+        });
+        old?.dispose();
+        _framesThisSecond++;
+      } catch (e) {
+        debugPrint('frame decode failed: $e');
+      }
+      conn.ackFrame(f.id);
+    }
+  }
+
+  // ---------------------------------------------------------------- geometry
+
+  Rect get _fitRect {
+    final img = _image;
+    if (img == null || _viewport.isEmpty) return Offset.zero & _viewport;
+    final s = math.min(_viewport.width / img.width, _viewport.height / img.height);
+    final w = img.width * s, h = img.height * s;
+    return Rect.fromLTWH((_viewport.width - w) / 2, (_viewport.height - h) / 2, w, h);
+  }
+
+  Rect get _imageRect => _zoomRect ?? _fitRect;
+
+  double get _zoom => _imageRect.width / math.max(_fitRect.width, 1);
+
+  /// Screen position → normalized desktop position.
+  Offset _toDesktop(Offset p) {
+    final r = _imageRect;
+    return Offset(
+      ((p.dx - r.left) / r.width).clamp(0.0, 1.0),
+      ((p.dy - r.top) / r.height).clamp(0.0, 1.0),
+    );
+  }
+
+  void _applyZoom(double zoom, Offset focal, Offset pan) {
+    final fit = _fitRect;
+    final cur = _imageRect;
+    zoom = zoom.clamp(1.0, 6.0);
+    if (zoom <= 1.01) {
+      setState(() => _zoomRect = null);
+      return;
+    }
+    final w = fit.width * zoom, h = fit.height * zoom;
+    var left = focal.dx - (focal.dx - cur.left) * (w / cur.width) + pan.dx;
+    var top = focal.dy - (focal.dy - cur.top) * (h / cur.height) + pan.dy;
+    left = w <= _viewport.width ? (_viewport.width - w) / 2 : left.clamp(_viewport.width - w, 0.0);
+    top = h <= _viewport.height ? (_viewport.height - h) / 2 : top.clamp(_viewport.height - h, 0.0);
+    setState(() => _zoomRect = Rect.fromLTWH(left, top, w, h));
+  }
+
+  // ---------------------------------------------------------------- gestures
+
+  void _onPointerDown(PointerDownEvent e) {
+    if (_activePointers == 0) {
+      _maxPointers = 0;
+      _movedFar = false;
+      _gestureStart = DateTime.now();
+      _downPos.clear();
+    }
+    _activePointers++;
+    _maxPointers = math.max(_maxPointers, _activePointers);
+    _downPos[e.pointer] = e.localPosition;
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    final start = _downPos[e.pointer];
+    if (start != null && (e.localPosition - start).distance > 14) _movedFar = true;
+  }
+
+  void _onPointerUp(PointerEvent e) {
+    _activePointers = math.max(0, _activePointers - 1);
+    if (_activePointers == 0 &&
+        _maxPointers == 2 &&
+        !_movedFar &&
+        DateTime.now().difference(_gestureStart) < const Duration(milliseconds: 300)) {
+      // Two-finger tap → right click.
+      if (_mode == ControlMode.touch && _downPos.isNotEmpty) {
+        final mid = _downPos.values.reduce((a, b) => a + b) / _downPos.length.toDouble();
+        final d = _toDesktop(mid);
+        conn.moveTo(d.dx, d.dy);
+      }
+      conn.button('right', 'click');
+      HapticFeedback.lightImpact();
+    }
+  }
+
+  void _onTapUp(TapUpDetails d) {
+    if (_maxPointers > 1) return; // part of a two-finger tap
+    if (_mode == ControlMode.touch) {
+      final p = _toDesktop(d.localPosition);
+      conn.moveTo(p.dx, p.dy);
+    }
+    conn.button('left', 'click');
+  }
+
+  void _onLongPressStart(LongPressStartDetails d) {
+    HapticFeedback.mediumImpact();
+    if (_mode == ControlMode.touch) {
+      final p = _toDesktop(d.localPosition);
+      conn.moveTo(p.dx, p.dy);
+      conn.button('right', 'click');
+    } else {
+      _lpDragging = true;
+      _lpLast = d.localPosition;
+      conn.button('left', 'down');
+    }
+  }
+
+  void _onLongPressMove(LongPressMoveUpdateDetails d) {
+    if (!_lpDragging) return;
+    _moveRelative(d.localPosition - _lpLast);
+    _lpLast = d.localPosition;
+  }
+
+  void _onLongPressEnd(LongPressEndDetails d) {
+    if (_lpDragging) conn.button('left', 'up');
+    _lpDragging = false;
+  }
+
+  void _onScaleStart(ScaleStartDetails d) {
+    _dragging = false;
+    _zooming = false;
+    _zoomAtStart = _zoom;
+    _dragOrigin = d.localFocalPoint;
+    _scrollAccum = Offset.zero;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails d) {
+    if (d.pointerCount >= 2) {
+      if (_dragging) {
+        conn.button('left', 'up');
+        _dragging = false;
+      }
+      if (!_zooming && (d.scale - 1).abs() > 0.08) _zooming = true;
+      if (_zooming) {
+        _applyZoom(_zoomAtStart * d.scale, d.localFocalPoint, d.focalPointDelta);
+      } else {
+        _scroll(d.focalPointDelta);
+      }
+      return;
+    }
+    if (_maxPointers > 1 || d.pointerCount != 1) return;
+
+    if (_mode == ControlMode.touch) {
+      if (!_dragging) {
+        final o = _toDesktop(_dragOrigin);
+        conn.moveTo(o.dx, o.dy);
+        conn.button('left', 'down');
+        _dragging = true;
+      }
+      final p = _toDesktop(d.localFocalPoint);
+      conn.moveTo(p.dx, p.dy);
+    } else {
+      _moveRelative(d.focalPointDelta);
+    }
+  }
+
+  void _onScaleEnd(ScaleEndDetails d) {
+    if (_dragging) conn.button('left', 'up');
+    _dragging = false;
+    _zooming = false;
+  }
+
+  /// Trackpad-style movement with mild acceleration.
+  void _moveRelative(Offset delta) {
+    final mons = conn.monitors.value;
+    final idx = conn.activeMonitor.value;
+    final deskW = idx == AgentConnection.allMonitors
+        ? mons.fold<int>(0, (sum, m) => sum + m.width)
+        : (mons.isNotEmpty && idx >= 0 && idx < mons.length ? mons[idx].width : 1920);
+    final pxPerPoint = deskW / math.max(_imageRect.width, 1);
+    final accel = 1.0 + math.min(delta.distance / 12, 2.0);
+    final v = delta * pxPerPoint * accel;
+    final dx = v.dx.round(), dy = v.dy.round();
+    if (dx != 0 || dy != 0) conn.moveBy(dx, dy);
+  }
+
+  /// Natural scrolling: content follows the fingers.
+  void _scroll(Offset delta) {
+    const step = 22.0;
+    _scrollAccum -= delta;
+    var sx = 0, sy = 0;
+    while (_scrollAccum.dy.abs() >= step) {
+      final s = _scrollAccum.dy.sign;
+      sy += s.toInt();
+      _scrollAccum = Offset(_scrollAccum.dx, _scrollAccum.dy - s * step);
+    }
+    while (_scrollAccum.dx.abs() >= step) {
+      final s = _scrollAccum.dx.sign;
+      sx += s.toInt();
+      _scrollAccum = Offset(_scrollAccum.dx - s * step, _scrollAccum.dy);
+    }
+    if (sx != 0 || sy != 0) conn.scroll(sx, sy);
+  }
+
+  // ---------------------------------------------------------------- keyboard
+
+  /// The hidden text field always holds [_sentinel]. Typed text appears after
+  /// it and is forwarded; deleting into it means backspace. Text that is
+  /// still being composed (voice dictation, suggestion bar) is sent only once
+  /// the keyboard commits it.
+  void _onTextChanged() {
+    final v = _textCtrl.value;
+    if (v.composing.isValid && !v.composing.isCollapsed) return;
+    final t = v.text;
+    if (t == _sentinel) return;
+
+    if (t.startsWith(_sentinel)) {
+      final added = t.substring(_sentinel.length);
+      final parts = added.split('\n');
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].isNotEmpty) conn.text(parts[i]);
+        if (i < parts.length - 1) conn.key('enter');
+      }
+    } else if (_sentinel.startsWith(t)) {
+      for (var i = 0; i < _sentinel.length - t.length; i++) {
+        conn.key('backspace');
+      }
+    } else {
+      // Keyboard replaced the whole value (e.g. autocorrect); send what we can.
+      final trimmed = t.trimLeft();
+      if (trimmed.isNotEmpty) conn.text(trimmed);
+    }
+    _textCtrl.value = const TextEditingValue(
+      text: _sentinel,
+      selection: TextSelection.collapsed(offset: _sentinel.length),
+    );
+  }
+
+  void _toggleKeyboard() {
+    setState(() => _keyboardOpen = !_keyboardOpen);
+    if (_keyboardOpen) {
+      _textFocus.requestFocus();
+      SystemChannels.textInput.invokeMethod('TextInput.show');
+    } else {
+      _textFocus.unfocus();
+    }
+  }
+
+  // ---------------------------------------------------------------- screens & mic
+
+  void _pickScreen(int index) {
+    conn.selectMonitor(index);
+    setState(() => _zoomRect = null);
+  }
+
+  void _toggleSound() {
+    HapticFeedback.selectionClick();
+    _sound.active.value ? _sound.stop() : _sound.start();
+  }
+
+  void _onSoundError() {
+    final err = conn.desktopAudioError.value;
+    if (err == null || !mounted) return;
+    _sound.stop();
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Computer sound: $err')));
+  }
+
+  Future<void> _toggleMic() async {
+    HapticFeedback.mediumImpact();
+    if (_mic.active.value) {
+      await _mic.stop();
+      return;
+    }
+    final err = await _mic.start();
+    if (err != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  // ---------------------------------------------------------------- sheets
+
+  void _showKeys() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (_) => KeysSheet(conn: conn),
+    );
+  }
+
+  void _showDisplay() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => _DisplaySheet(conn: conn, onChanged: () => setState(() => _zoomRect = null)),
+    );
+  }
+
+  // ---------------------------------------------------------------- build
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: LayoutBuilder(builder: (context, box) {
+              final size = box.biggest;
+              if (size != _viewport) {
+                _viewport = size;
+                _zoomRect = null;
+              }
+              return Listener(
+                onPointerDown: _onPointerDown,
+                onPointerMove: _onPointerMove,
+                onPointerUp: _onPointerUp,
+                onPointerCancel: _onPointerUp,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: _onTapUp,
+                  onLongPressStart: _onLongPressStart,
+                  onLongPressMoveUpdate: _onLongPressMove,
+                  onLongPressEnd: _onLongPressEnd,
+                  onScaleStart: _onScaleStart,
+                  onScaleUpdate: _onScaleUpdate,
+                  onScaleEnd: _onScaleEnd,
+                  child: CustomPaint(
+                    size: size,
+                    painter: _DesktopPainter(_image, _imageRect, _cursor),
+                  ),
+                ),
+              );
+            }),
+          ),
+          if (_image == null)
+            const Center(child: CircularProgressIndicator()),
+
+          // Off-screen text field that receives the phone keyboard.
+          Positioned(
+            left: -1000,
+            top: 0,
+            width: 200,
+            child: TextField(
+              controller: _textCtrl,
+              focusNode: _textFocus,
+              autocorrect: false,
+              enableSuggestions: true,
+              keyboardType: TextInputType.multiline,
+              maxLines: null,
+              onTapOutside: (_) {},
+            ),
+          ),
+
+          // Stats chip.
+          Positioned(
+            top: MediaQuery.paddingOf(context).top + 8,
+            left: 12,
+            child: _StatsChip(fps: _fps, latency: conn.latencyMs, name: conn.device.name),
+          ),
+
+          // Toolbar.
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: MediaQuery.paddingOf(context).bottom + 12,
+            child: Center(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 180),
+                child: _toolbarVisible
+                    ? _Toolbar(
+                        key: const ValueKey('bar'),
+                        conn: conn,
+                        mic: _mic,
+                        onMic: _toggleMic,
+                        sound: _sound,
+                        onSound: _toggleSound,
+                        onScreen: _pickScreen,
+                        mode: _mode,
+                        keyboardOpen: _keyboardOpen,
+                        onKeyboard: _toggleKeyboard,
+                        onMode: () => setState(() => _mode =
+                            _mode == ControlMode.touch ? ControlMode.trackpad : ControlMode.touch),
+                        onKeys: _showKeys,
+                        onDisplay: _showDisplay,
+                        onHide: () => setState(() => _toolbarVisible = false),
+                        onClose: () => Navigator.of(context).pop(),
+                      )
+                    : IconButton.filledTonal(
+                        key: const ValueKey('handle'),
+                        onPressed: () => setState(() => _toolbarVisible = true),
+                        icon: const Icon(Icons.keyboard_arrow_up),
+                        style: IconButton.styleFrom(
+                          backgroundColor: scheme.surfaceContainerHigh.withValues(alpha: 0.7),
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DesktopPainter extends CustomPainter {
+  _DesktopPainter(this.image, this.rect, this.cursor);
+  final ui.Image? image;
+  final Rect rect;
+  final Offset cursor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final img = image;
+    if (img == null) return;
+    paintImage(
+      canvas: canvas,
+      rect: rect,
+      image: img,
+      fit: BoxFit.fill,
+      filterQuality: FilterQuality.medium,
+    );
+    if (cursor.dx < 0 || cursor.dy < 0 || cursor.dx > 1 || cursor.dy > 1) return;
+    final p = Offset(rect.left + cursor.dx * rect.width, rect.top + cursor.dy * rect.height);
+    const s = 1.1;
+    final path = Path()
+      ..moveTo(p.dx, p.dy)
+      ..lineTo(p.dx, p.dy + 17 * s)
+      ..lineTo(p.dx + 4.5 * s, p.dy + 13 * s)
+      ..lineTo(p.dx + 7.5 * s, p.dy + 19.5 * s)
+      ..lineTo(p.dx + 10 * s, p.dy + 18.5 * s)
+      ..lineTo(p.dx + 7 * s, p.dy + 12 * s)
+      ..lineTo(p.dx + 12.5 * s, p.dy + 12 * s)
+      ..close();
+    canvas.drawPath(path, Paint()..color = Colors.white);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = Colors.black
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_DesktopPainter old) =>
+      old.image != image || old.rect != rect || old.cursor != cursor;
+}
+
+class _StatsChip extends StatelessWidget {
+  const _StatsChip({required this.fps, required this.latency, required this.name});
+  final int fps;
+  final ValueNotifier<int?> latency;
+  final String name;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int?>(
+      valueListenable: latency,
+      builder: (context, ms, _) {
+        final color = ms == null
+            ? Colors.grey
+            : ms < 60
+                ? Colors.greenAccent
+                : ms < 150
+                    ? Colors.amberAccent
+                    : Colors.redAccent;
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.55),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.circle, size: 8, color: color),
+              const SizedBox(width: 6),
+              Text(
+                '$name · ${ms ?? '–'} ms · $fps fps',
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _Toolbar extends StatelessWidget {
+  const _Toolbar({
+    super.key,
+    required this.conn,
+    required this.mic,
+    required this.onMic,
+    required this.sound,
+    required this.onSound,
+    required this.onScreen,
+    required this.mode,
+    required this.keyboardOpen,
+    required this.onKeyboard,
+    required this.onMode,
+    required this.onKeys,
+    required this.onDisplay,
+    required this.onHide,
+    required this.onClose,
+  });
+
+  final AgentConnection conn;
+  final MicStreamer mic;
+  final VoidCallback onMic;
+  final DesktopAudioPlayer sound;
+  final VoidCallback onSound;
+  final ValueChanged<int> onScreen;
+  final ControlMode mode;
+  final bool keyboardOpen;
+  final VoidCallback onKeyboard, onMode, onKeys, onDisplay, onHide, onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    Widget btn(IconData icon, String tip, VoidCallback onTap, {bool active = false}) => IconButton(
+          tooltip: tip,
+          onPressed: onTap,
+          isSelected: active,
+          icon: Icon(icon),
+          color: active ? scheme.primary : scheme.onSurface,
+        );
+    return Material(
+      color: scheme.surfaceContainerHigh.withValues(alpha: 0.88),
+      shape: const StadiumBorder(),
+      elevation: 6,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          btn(Icons.keyboard_outlined, 'Keyboard', onKeyboard, active: keyboardOpen),
+          btn(
+            mode == ControlMode.touch ? Icons.touch_app_outlined : Icons.mouse_outlined,
+            mode == ControlMode.touch ? 'Touch mode' : 'Trackpad mode',
+            onMode,
+          ),
+          btn(Icons.keyboard_command_key, 'Special keys', onKeys),
+          _ScreensButton(conn: conn, onScreen: onScreen),
+          ValueListenableBuilder(
+            valueListenable: sound.active,
+            builder: (context, on, _) => btn(
+              on ? Icons.volume_up_outlined : Icons.volume_off_outlined,
+              on ? 'Mute computer sound' : 'Play computer sound here',
+              onSound,
+              active: on,
+            ),
+          ),
+          _MicButton(mic: mic, onTap: onMic),
+          btn(Icons.tune, 'Quality', onDisplay),
+          btn(Icons.keyboard_arrow_down, 'Hide', onHide),
+          btn(Icons.close, 'Disconnect', onClose),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Switch between screens, or show them all side by side.
+class _ScreensButton extends StatelessWidget {
+  const _ScreensButton({required this.conn, required this.onScreen});
+  final AgentConnection conn;
+  final ValueChanged<int> onScreen;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder(
+      valueListenable: conn.monitors,
+      builder: (context, mons, _) {
+        if (mons.length < 2) return const SizedBox.shrink();
+        return ValueListenableBuilder(
+          valueListenable: conn.activeMonitor,
+          builder: (context, active, _) {
+            final all = active == AgentConnection.allMonitors;
+            return PopupMenuButton<int>(
+              tooltip: 'Screens',
+              initialValue: active,
+              onSelected: onScreen,
+              icon: Badge(
+                label: Text(all ? 'All' : '${active + 1}'),
+                child: Icon(all ? Icons.view_column_outlined : Icons.desktop_windows_outlined),
+              ),
+              itemBuilder: (_) => [
+                for (final m in mons)
+                  PopupMenuItem(
+                    value: m.index,
+                    child: ListTile(
+                      leading: Icon(active == m.index ? Icons.radio_button_checked : Icons.radio_button_off),
+                      title: Text('Screen ${m.index + 1}${m.primary ? ' (main)' : ''}'),
+                      subtitle: Text('${m.name} · ${m.width}×${m.height}'),
+                    ),
+                  ),
+                const PopupMenuDivider(),
+                PopupMenuItem(
+                  value: AgentConnection.allMonitors,
+                  child: ListTile(
+                    leading: Icon(all ? Icons.radio_button_checked : Icons.radio_button_off),
+                    title: const Text('All screens side by side'),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+/// Mic on/off with a live level ring.
+class _MicButton extends StatelessWidget {
+  const _MicButton({required this.mic, required this.onTap});
+  final MicStreamer mic;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder(
+      valueListenable: mic.active,
+      builder: (context, on, _) => ValueListenableBuilder(
+        valueListenable: mic.level,
+        builder: (context, level, _) {
+          final glow = on ? (0.25 + math.min(level * 2.5, 1.0) * 0.75) : 0.0;
+          return Container(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: on ? Colors.redAccent.withValues(alpha: 0.18 + glow * 0.3) : null,
+              border: on ? Border.all(color: Colors.redAccent.withValues(alpha: glow), width: 2) : null,
+            ),
+            child: IconButton(
+              tooltip: on ? 'Stop microphone' : 'Send microphone to computer',
+              onPressed: onTap,
+              icon: Icon(on ? Icons.mic : Icons.mic_none, color: on ? Colors.redAccent : null),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _DisplaySheet extends StatefulWidget {
+  const _DisplaySheet({required this.conn, required this.onChanged});
+  final AgentConnection conn;
+  final VoidCallback onChanged;
+
+  @override
+  State<_DisplaySheet> createState() => _DisplaySheetState();
+}
+
+class _DisplaySheetState extends State<_DisplaySheet> {
+  static const _presets = qualityPresets;
+
+  @override
+  Widget build(BuildContext context) {
+    final conn = widget.conn;
+    final text = Theme.of(context).textTheme;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Quality', style: text.titleMedium),
+          const SizedBox(height: 10),
+          SegmentedButton<int>(
+            segments: [
+              for (var i = 0; i < _presets.length; i++)
+                ButtonSegment(value: i, label: Text(_presets[i].$1)),
+            ],
+            selected: {selectedQuality},
+            onSelectionChanged: (s) {
+              setState(() => selectedQuality = s.first);
+              applyQuality(conn);
+            },
+          ),
+          const SizedBox(height: 4),
+          Text(_presets[selectedQuality].$2, style: text.bodySmall),
+          ValueListenableBuilder(
+            valueListenable: conn.monitors,
+            builder: (context, mons, _) {
+              if (mons.length < 2) return const SizedBox.shrink();
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const SizedBox(height: 20),
+                Text('Screen', style: text.titleMedium),
+                const SizedBox(height: 6),
+                ValueListenableBuilder(
+                  valueListenable: conn.activeMonitor,
+                  builder: (context, active, _) => RadioGroup<int>(
+                    groupValue: active,
+                    onChanged: (i) {
+                      if (i == null) return;
+                      conn.selectMonitor(i);
+                      widget.onChanged();
+                    },
+                    child: Column(children: [
+                      for (final m in mons)
+                        RadioListTile<int>(
+                          value: m.index,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text('Screen ${m.index + 1}${m.primary ? '  (main)' : ''}'),
+                          subtitle: Text('${m.name} · ${m.width} × ${m.height}'),
+                        ),
+                      const RadioListTile<int>(
+                        value: AgentConnection.allMonitors,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('All screens side by side'),
+                      ),
+                    ]),
+                  ),
+                ),
+              ]);
+            },
+          ),
+        ]),
+      ),
+    );
+  }
+}
