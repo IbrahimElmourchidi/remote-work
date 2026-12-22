@@ -1,0 +1,166 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  agent:
+    name: Agent (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so the program also runs on older distributions.
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-universal, os: macos-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libgbm-dev libdrm-dev \
+            libegl-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev
+
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          if [ "$RUNNER_OS" = macOS ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
+          # Windows: link the C runtime in, so users don't have to install it.
+          if [ "$RUNNER_OS" = Windows ]; then echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"; fi
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          else
+            cargo build --release --locked
+          fi
+
+      - name: Package
+        env:
+          NAME: remote-work-${{ matrix.name }}
+        run: |
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            Linux)
+              mkdir "$NAME"
+              cp target/release/agent "$NAME/remote-work"
+              cp target/release/rw README.md "$NAME/"
+              tar czf "dist/$NAME.tar.gz" "$NAME"
+              ;;
+            Windows)
+              mkdir "$NAME"
+              cp target/release/agent.exe "$NAME/Remote Work.exe"
+              cp target/release/rw.exe README.md "$NAME/"
+              7z a "dist/$NAME.zip" "$NAME"
+              ;;
+            macOS)
+              app="Remote Work.app"
+              mkdir -p "$app/Contents/MacOS"
+              version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "agent") | .version')
+              sed "s/VERSION/$version/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+              for b in agent:remote-work rw:rw; do
+                lipo -create -output "$app/Contents/MacOS/${b#*:}" \
+                  "target/aarch64-apple-darwin/release/${b%:*}" "target/x86_64-apple-darwin/release/${b%:*}"
+              done
+              # Ad-hoc signature: required to run on Apple silicon. Not a Developer ID.
+              codesign --force --deep --sign - "$app"
+              codesign --verify --strict "$app"
+              ditto -c -k --keepParent "$app" "dist/$NAME.zip"
+              ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: remote-work-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Phone app (Android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.1
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test
+
+      # Optional: without these secrets the APK gets a throwaway debug
+      # signature, and phones can't update from one build to the next.
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret: the APK is signed with a temporary debug key."
+            exit 0
+          fi
+          echo "$KEYSTORE" | base64 -d > android/app/release.jks
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=release\nkeyPassword=%s\n' "$PASSWORD" "$PASSWORD" > android/key.properties
+
+      - run: flutter build apk --release
+      - run: mkdir -p ../dist && cp build/app/outputs/flutter-apk/app-release.apk ../dist/remote-work-android.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: remote-work-android
+          path: dist/*
+          if-no-files-found: error
+
+  # A version tag (v0.1.0) prepares a draft release; publish it on GitHub.
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [agent, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --generate-notes --title "Remote Work $GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

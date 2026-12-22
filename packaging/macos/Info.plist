@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Remote Work</string>
+	<key>CFBundleDisplayName</key>
+	<string>Remote Work</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.utanium.remote-work</string>
+	<key>CFBundleExecutable</key>
+	<string>remote-work</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>VERSION</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.3</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Remote Work lets your phone find and control this computer on your network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotework._tcp</string>
+	</array>
+</dict>
+</plist>
