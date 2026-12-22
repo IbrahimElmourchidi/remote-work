@@ -47,6 +47,9 @@ fn main() -> anyhow::Result<()> {
     let state = AppState::new(config, input::spawn());
     virtual_mic::cleanup_stale();
     let ctl = Controller::new(rt, state);
+    // Before the tunnel starts: killed without a chance to stop it, its program
+    // would live on and keep the internet address busy.
+    let stop = shutdown_signal(&ctl);
     ctl.start();
     // `--remote` / `--remote=cloudflare` turn internet access on for computers
     // without a window.
@@ -68,12 +71,27 @@ fn main() -> anyhow::Result<()> {
     }
 
     if headless {
-        wait_for_tunnel(&ctl);
-        print_pairing(&ctl);
-        ctl.rt.block_on(shutdown_signal());
+        ctl.rt.block_on(async {
+            tokio::pin!(stop);
+            tokio::select! {
+                _ = &mut stop => return,
+                _ = wait_for_tunnel(&ctl) => {}
+            }
+            print_pairing(&ctl);
+            stop.await;
+        });
         ctl.shutdown();
         return Ok(());
     }
+    let c = ctl.clone();
+    ctl.rt.spawn(async move {
+        stop.await;
+        let _ = tokio::task::spawn_blocking(move || {
+            c.shutdown();
+            std::process::exit(0);
+        })
+        .await;
+    });
     let result = ui::run(ctl.clone());
     ctl.shutdown();
     result
@@ -83,29 +101,38 @@ fn state_provider(ctl: &Controller) -> Provider {
     ctl.state.config.lock().unwrap().tunnel_provider
 }
 
-/// Ctrl+C, or the signal service managers send.
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-            }
-            return;
+/// Completes on Ctrl+C or the signal service managers send. A signal counts from
+/// this call on, even if the result is awaited later.
+#[cfg(unix)]
+fn shutdown_signal(ctl: &Controller) -> impl Future<Output = ()> + Send + 'static {
+    use tokio::signal::unix::{signal, SignalKind};
+    let _in_runtime = ctl.rt.enter();
+    let signals = signal(SignalKind::interrupt()).and_then(|i| Ok((i, signal(SignalKind::terminate())?)));
+    async move {
+        match signals {
+            Ok((mut interrupt, mut terminate)) => tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            },
+            Err(_) => std::future::pending().await, // signals keep their default effect
         }
     }
-    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal(_: &Controller) -> impl Future<Output = ()> + Send + 'static {
+    async {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Gives the tunnel a few seconds, so the printed QR code includes the internet address.
-fn wait_for_tunnel(ctl: &Controller) {
+async fn wait_for_tunnel(ctl: &Controller) {
     for _ in 0..100 {
         if ctl.remote_status() != TunnelStatus::Starting {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 

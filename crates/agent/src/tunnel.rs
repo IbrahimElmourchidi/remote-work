@@ -358,9 +358,9 @@ pub fn clean_domain(input: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Captured from ngrok 3.39 without an account.
+    // Captured from ngrok 3.39.
     const NO_TOKEN: &str = r#"{"t":"2026-12-22T11:25:10+0200","lvl":"eror","msg":"session closing","obj":"tunnels.session","err":"authentication failed: This ngrok session is not authenticated. ngrok requires an account and a valid credential to start a session.\n\nSign up for an account: https://dashboard.ngrok.com/signup\r\n\r\nERR_NGROK_4018\r\n"}"#;
-    const STARTED: &str = r#"{"t":"2026-12-22T11:25:10+0200","lvl":"info","msg":"started tunnel","obj":"tunnels","name":"command_line","addr":"http://127.0.0.1:4000","url":"https://my-name.ngrok-free.app"}"#;
+    const STARTED: &str = r#"{"t":"2026-12-22T11:25:10+0200","lvl":"info","msg":"started tunnel","obj":"tunnels","name":"command_line","addr":{"Scheme":"http","Opaque":"","User":null,"Host":"127.0.0.1:4000","Path":""},"url":"https://my-name.ngrok-free.app"}"#;
 
     #[test]
     fn reads_ngrok_log_lines() {
