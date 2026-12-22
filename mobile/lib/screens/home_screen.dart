@@ -90,20 +90,20 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _connectSaved(SavedDevice d) async {
-    // Try the address seen on the LAN right now first (DHCP may have changed it),
-    // then the last address that worked.
     final nearby = discovery.byId(d.id);
-    final candidates = <(String, int)>{
-      if (nearby != null) for (final h in nearby.hosts) (h, nearby.port),
-      (d.host, d.port),
-    }.toList();
+    final endpoints = d.endpoints(nearby);
 
     AgentAuthException? authError;
     final conn = await _withProgress('Connecting to ${d.name}…', () async {
       Object? lastError;
-      for (final (host, port) in candidates) {
+      for (final endpoint in endpoints) {
         try {
-          return await AgentConnection.auth(host: host, port: port, token: d.token);
+          return await AgentConnection.auth(
+            endpoint,
+            deviceId: d.id,
+            token: d.token,
+            lanTimeout: d.lanTimeout(nearby),
+          );
         } on AgentAuthException catch (e) {
           authError = e;
           rethrow;
@@ -118,32 +118,48 @@ class _HomeScreenState extends State<HomeScreen> {
       if (authError?.unknownToken == true && mounted) {
         final again = await _confirm('Pair again?',
             '${d.name} does not recognize this phone anymore. Enter the PIN shown on the computer to pair again.');
-        if (again) _pairManually(host: candidates.first.$1, port: candidates.first.$2);
+        if (again) _pairManually(host: endpoints.first.host, port: endpoints.first.port);
       }
       return;
     }
+    if (!conn.endpoint.secure) {
+      d
+        ..host = conn.endpoint.host
+        ..port = conn.endpoint.port;
+    }
     d
-      ..host = conn.host
-      ..port = conn.port
       ..name = conn.device.name
       ..os = conn.device.os
+      ..publicHost = conn.device.publicHost
       ..lastUsed = DateTime.now().millisecondsSinceEpoch;
+    conn.onPublicHost = (h) => store.setPublicHost(d, h);
     await store.update(d);
     if (mounted) await _openRemote(conn);
   }
 
-  Future<void> _pair(String host, int port, String pin) async {
-    final conn = await _withProgress('Pairing…', () => AgentConnection.pair(host: host, port: port, pin: pin));
+  Future<void> _pair(PairingCode code) async {
+    final conn = await _withProgress('Pairing…', () async {
+      try {
+        return await AgentConnection.pair(lanEndpoint(code.host, code.port), pin: code.pin, key: code.key);
+      } on AgentUnreachableException {
+        // Phone on mobile data or another Wi-Fi: use the internet address from the QR code.
+        if (code.publicHost == null || code.key == null) rethrow;
+        return AgentConnection.pair(internetEndpoint(code.publicHost!), pin: '', key: code.key);
+      }
+    });
     if (conn == null) return;
-    await store.upsert(SavedDevice(
+    final device = SavedDevice(
       id: conn.device.id,
       name: conn.device.name,
       os: conn.device.os,
-      host: conn.host,
-      port: conn.port,
+      host: code.host,
+      port: code.port,
       token: conn.newToken!,
       lastUsed: DateTime.now().millisecondsSinceEpoch,
-    ));
+      publicHost: conn.device.publicHost,
+    );
+    conn.onPublicHost = (h) => store.setPublicHost(device, h);
+    await store.upsert(device);
     if (!mounted) return;
     _toast('${conn.device.name} saved');
     await _openRemote(conn);
@@ -158,7 +174,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (!mounted) return;
     if (result is PairingCode) {
-      await _pair(result.host, result.port, result.pin);
+      await _pair(result);
     } else if (result == enterPinInstead) {
       await _pairManually(
         host: nearby?.hosts.first,
@@ -169,11 +185,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _pairManually({String? host, int? port, String? title}) async {
-    final result = await showDialog<(String, int, String)>(
+    final result = await showDialog<PairingCode>(
       context: context,
       builder: (_) => _PairDialog(host: host, port: port, title: title),
     );
-    if (result != null) await _pair(result.$1, result.$2, result.$3);
+    if (result != null) await _pair(result);
   }
 
   Future<bool> _confirm(String title, String body) async {
@@ -207,6 +223,11 @@ class _HomeScreenState extends State<HomeScreen> {
             title: const Text('Edit address'),
             subtitle: Text('${d.host}:${d.port}'),
             onTap: () => Navigator.pop(ctx, 'address'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.public),
+            title: const Text('From anywhere'),
+            subtitle: Text(d.publicHost ?? 'Off. Turn on "Access from anywhere" in the computer\'s window.'),
           ),
           ListTile(
             leading: Icon(Icons.delete_outline, color: Theme.of(ctx).colorScheme.error),
@@ -303,7 +324,11 @@ class _HomeScreenState extends State<HomeScreen> {
                   itemBuilder: (_, i) {
                     final d = saved[i];
                     final link = hub.stateOf(d.id);
-                    final where = discovery.byId(d.id) != null ? 'On this network' : d.host;
+                    final where = discovery.byId(d.id) != null
+                        ? 'On this network'
+                        : hub.viaInternet(d.id)
+                            ? 'Over the internet'
+                            : d.host;
                     return _DeviceCard(
                       name: d.name,
                       os: d.os,
@@ -598,7 +623,10 @@ class _PairDialogState extends State<_PairDialog> {
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
         FilledButton(
           onPressed: _valid
-              ? () => Navigator.pop(context, (_host.text.trim(), int.parse(_port.text), _pin.text.trim()))
+              ? () => Navigator.pop(
+                    context,
+                    PairingCode(host: _host.text.trim(), port: int.parse(_port.text), pin: _pin.text.trim()),
+                  )
               : null,
           child: const Text('Connect'),
         ),

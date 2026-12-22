@@ -36,11 +36,24 @@ pub struct Config {
     #[serde(default)]
     pub firewall_opened_port: Option<u16>,
     /// Save the phone microphone stream to WAV files (for testing).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub record_mic: bool,
     /// Make the phone microphone an input device of this computer.
     #[serde(default = "default_true")]
     pub virtual_mic: bool,
+    /// Reachable from the internet through ngrok.
+    #[serde(default)]
+    pub remote_access: bool,
+    /// `None` = the token saved in ngrok's own settings, if any.
+    #[serde(default)]
+    pub ngrok_authtoken: Option<String>,
+    /// `None` = the fixed domain that comes with the ngrok account.
+    #[serde(default)]
+    pub ngrok_domain: Option<String>,
+    /// Last address the tunnel had. Phones are told this one even while the
+    /// tunnel is reconnecting.
+    #[serde(default)]
+    pub public_host: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -76,6 +89,10 @@ impl Config {
             firewall_opened_port: None,
             record_mic: false,
             virtual_mic: true,
+            remote_access: false,
+            ngrok_authtoken: None,
+            ngrok_domain: None,
+            public_host: None,
         };
         cfg.save()?;
         Ok(cfg)
@@ -87,8 +104,7 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        restrict_permissions(&tmp);
+        write_private(&tmp, &serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -108,6 +124,15 @@ impl Config {
         let h = sha256_hex(token);
         self.clients.iter().find(|c| constant_time_eq(c.token_sha256.as_bytes(), h.as_bytes()))
     }
+
+    pub fn is_paired(&self, token_sha256: &str) -> bool {
+        self.clients.iter().any(|c| c.token_sha256 == token_sha256)
+    }
+
+    /// Internet address to give to phones.
+    pub fn internet_host(&self) -> Option<String> {
+        self.public_host.clone().filter(|_| self.remote_access)
+    }
 }
 
 pub fn random_hex(bytes: usize) -> String {
@@ -116,7 +141,7 @@ pub fn random_hex(bytes: usize) -> String {
     to_hex(&buf)
 }
 
-fn sha256_hex(s: &str) -> String {
+pub fn sha256_hex(s: &str) -> String {
     to_hex(&Sha256::digest(s.as_bytes()))
 }
 
@@ -124,7 +149,7 @@ fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -135,11 +160,17 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(unix)]
-fn restrict_permissions(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+/// Writes a file only this user can read (it holds the ngrok token).
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // A leftover file would keep its old permissions.
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)
 }
-
-#[cfg(not(unix))]
-fn restrict_permissions(_: &std::path::Path) {}

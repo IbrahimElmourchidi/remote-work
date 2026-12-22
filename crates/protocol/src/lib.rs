@@ -36,8 +36,16 @@ pub enum BinKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
-    /// First message on a fresh device: the PIN shown on the desktop.
-    Pair { pin: String, client_name: String },
+    /// First message on a fresh device: the PIN shown on the desktop, or the
+    /// one-time key from its QR code. Over the internet only the key works,
+    /// because a 6-digit PIN could be guessed.
+    Pair {
+        #[serde(default)]
+        pin: String,
+        client_name: String,
+        #[serde(default)]
+        key: Option<String>,
+    },
     /// First message on a saved device: the token received when pairing.
     Auth {
         token: String,
@@ -77,6 +85,10 @@ pub enum ServerMsg {
     Pong { ts: u64 },
     /// A message for the phone's notification shade (notify sessions only).
     Notification(Notification),
+    /// Data used by this connection so far, sent about once a second.
+    Traffic(TrafficInfo),
+    /// The internet address changed; `None` = remote access was turned off.
+    PublicAddress { host: Option<String> },
     /// Computer sound is about to stream in this format.
     DesktopAudio { sample_rate: u32, channels: u16 },
     /// Computer sound could not be started.
@@ -113,6 +125,42 @@ pub struct DeviceInfo {
     pub name: String,
     pub os: String,
     pub protocol: u32,
+    /// Host name that reaches this computer from anywhere (`wss://host/ws`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_host: Option<String>,
+}
+
+/// Bytes on the wire of one connection, counted by the agent at the socket
+/// (video, sound, control messages and WebSocket framing).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrafficInfo {
+    /// Agent → phone (the phone's download).
+    pub sent: u64,
+    /// Phone → agent (the phone's upload).
+    pub received: u64,
+    /// Current speed, averaged over the last few seconds.
+    pub sent_per_sec: u64,
+    pub received_per_sec: u64,
+    /// Age of the connection.
+    pub seconds: u64,
+}
+
+impl TrafficInfo {
+    /// What an hour costs at this connection's average rate, both directions.
+    pub fn bytes_per_hour(&self) -> u64 {
+        ((self.sent + self.received) as u128 * 3600 / self.seconds.max(1) as u128) as u64
+    }
+}
+
+/// "734 KB", "12.4 MB", "1.32 GB" (decimal units, like data plans).
+pub fn human_bytes(bytes: u64) -> String {
+    let b = bytes as f64;
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.0} KB", b / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", b / 1e6),
+        _ => format!("{:.2} GB", b / 1e9),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +252,26 @@ mod tests {
             r#"{"t":"input","event":{"t":"key","key":{"char":"c"},"modifiers":["ctrl"]}}"#
         );
         let back: ClientMsg = serde_json::from_str(r#"{"t":"pair","pin":"123456","client_name":"phone"}"#).unwrap();
-        assert!(matches!(back, ClientMsg::Pair { .. }));
+        assert!(matches!(back, ClientMsg::Pair { key: None, .. }));
+        let t = ServerMsg::Traffic(TrafficInfo { sent: 5, received: 1, sent_per_sec: 2, received_per_sec: 0, seconds: 3 });
+        assert_eq!(
+            serde_json::to_string(&t).unwrap(),
+            r#"{"t":"traffic","sent":5,"received":1,"sent_per_sec":2,"received_per_sec":0,"seconds":3}"#
+        );
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(734_000), "734 KB");
+        assert_eq!(human_bytes(12_400_000), "12.4 MB");
+        assert_eq!(human_bytes(1_320_000_000), "1.32 GB");
+    }
+
+    #[test]
+    fn hourly_estimate() {
+        let t = TrafficInfo { sent: 900, received: 100, seconds: 10, ..Default::default() };
+        assert_eq!(t.bytes_per_hour(), 360_000);
+        assert_eq!(TrafficInfo::default().bytes_per_hour(), 0);
     }
 }

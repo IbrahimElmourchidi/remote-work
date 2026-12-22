@@ -50,6 +50,12 @@ class DeviceStore extends ChangeNotifier {
 
   Future<void> update(SavedDevice device) => _persist();
 
+  Future<void> setPublicHost(SavedDevice device, String? host) async {
+    if (device.publicHost == host) return;
+    device.publicHost = host;
+    await _persist();
+  }
+
   Future<void> _persist() async {
     _sort();
     await _storage.write(

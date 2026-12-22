@@ -25,7 +25,7 @@ impl MicRecorder {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let stamp = chrono_like_stamp();
+        let stamp = utc_stamp();
         let path = dir.join(format!("mic-{stamp}-{safe}.wav"));
         let spec = hound::WavSpec {
             channels,
@@ -61,16 +61,17 @@ pub fn peak(pcm: &[u8]) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Local time as YYYYMMDD-HHMMSS without pulling in a date crate.
-fn chrono_like_stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // UTC is fine for file names; days-from-civil algorithm (Howard Hinnant).
-    let days = secs.div_euclid(86_400);
+/// UTC time as YYYYMMDD-HHMMSS without pulling in a date crate.
+fn utc_stamp() -> String {
+    let secs = crate::config::now_secs() as i64;
     let tod = secs.rem_euclid(86_400);
-    let z = days + 719_468;
+    let (y, m, d) = civil_date(secs);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", tod / 3600, tod % 3600 / 60, tod % 60)
+}
+
+/// Unix seconds → UTC (year, month, day); days-from-civil algorithm (Howard Hinnant).
+pub fn civil_date(secs: i64) -> (i64, i64, i64) {
+    let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -78,6 +79,5 @@ fn chrono_like_stamp() -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", tod / 3600, tod % 3600 / 60, tod % 60)
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }

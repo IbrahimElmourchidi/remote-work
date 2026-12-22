@@ -13,6 +13,8 @@ mod net;
 mod recorder;
 mod server;
 mod state;
+mod traffic;
+mod tunnel;
 mod ui;
 mod virtual_mic;
 
@@ -22,6 +24,7 @@ use qrcode::QrCode;
 use crate::config::Config;
 use crate::controller::{Controller, ServerStatus};
 use crate::state::AppState;
+use crate::tunnel::TunnelStatus;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -44,15 +47,49 @@ fn main() -> anyhow::Result<()> {
     virtual_mic::cleanup_stale();
     let ctl = Controller::new(rt, state);
     ctl.start();
+    // `--remote` turns internet access on for computers without a window.
+    if args.iter().any(|a| a == "--remote") {
+        ctl.set_remote_access(true)?;
+    } else {
+        ctl.apply_remote_access();
+    }
 
     if headless {
+        wait_for_tunnel(&ctl);
         print_pairing(&ctl);
-        ctl.rt.block_on(async {
-            let _ = tokio::signal::ctrl_c().await;
-        });
+        ctl.rt.block_on(shutdown_signal());
+        ctl.shutdown();
         return Ok(());
     }
-    ui::run(ctl)
+    let result = ui::run(ctl.clone());
+    ctl.shutdown();
+    result
+}
+
+/// Ctrl+C, or the signal service managers send.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Gives ngrok a few seconds, so the printed QR code includes the internet address.
+fn wait_for_tunnel(ctl: &Controller) {
+    for _ in 0..100 {
+        if ctl.remote_status() != TunnelStatus::Starting {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// Terminal output for `--headless` (servers without a screen session UI).
@@ -61,18 +98,22 @@ fn print_pairing(ctl: &Controller) {
         eprintln!("server not running: {:?}", ctl.status());
         return;
     };
-    let (name, id) = {
-        let c = ctl.state.config.lock().unwrap();
-        (c.name.clone(), c.device_id.clone())
-    };
+    let name = ctl.state.config.lock().unwrap().name.clone();
     let pin = ctl.state.current_pin();
     let ip = net::lan_ip().map(|i| i.to_string()).unwrap_or_else(|| "?".into());
-    let uri = format!("remotework://pair?host={ip}&port={port}&pin={pin}&id={id}");
+    let uri = ctl.state.pairing_uri(&ip, port);
+    tracing::debug!("pairing link: {uri}");
 
     println!();
     println!("  Remote Work agent — {name}");
     println!("  Address : {ip}:{port}");
     println!("  PIN     : {pin}");
+    match ctl.remote_status() {
+        TunnelStatus::Off => {}
+        TunnelStatus::Online { host } => println!("  Internet: https://{host}"),
+        TunnelStatus::Failed(p) => println!("  Internet: not available. {}", p.message()),
+        s => println!("  Internet: {s:?}"),
+    }
     if let Ok(code) = QrCode::new(uri.as_bytes()) {
         println!("{}", code.render::<Dense1x2>().quiet_zone(true).build());
     }

@@ -41,15 +41,19 @@ pub struct Shared {
     pub force_frame: AtomicBool,
     /// Video paused by the phone (app in background): capture nothing.
     pub paused: AtomicBool,
+    /// Desktop area of the last picture sent. Touches are relative to what the
+    /// phone shows, so this stays right when screens or resolutions change.
+    pub view: Mutex<Rect>,
 }
 
 impl Shared {
-    pub fn new() -> Arc<Self> {
+    pub fn new(view: Rect) -> Arc<Self> {
         Arc::new(Self {
             settings: Mutex::new(StreamSettings::default()),
             active_monitor: AtomicUsize::new(0),
             force_frame: AtomicBool::new(true),
             paused: AtomicBool::new(false),
+            view: Mutex::new(view),
         })
     }
 }
@@ -160,6 +164,7 @@ pub fn run(
         };
         last_raw = img.into_raw();
         last_cursor = (cx, cy);
+        *shared.view.lock().unwrap() = view;
 
         frame_id = frame_id.wrapping_add(1);
         let mut msg = Vec::with_capacity(protocol::VIDEO_HEADER_LEN + jpeg.len());
@@ -213,7 +218,7 @@ fn rect_of(m: &Monitor) -> anyhow::Result<Rect> {
 }
 
 /// Bounding box of all monitors in global desktop coordinates.
-pub fn union_rect(rects: &[Rect]) -> Rect {
+fn union_rect(rects: &[Rect]) -> Rect {
     let x0 = rects.iter().map(|r| r.x).min().unwrap_or(0);
     let y0 = rects.iter().map(|r| r.y).min().unwrap_or(0);
     let x1 = rects.iter().map(|r| r.x + r.w as i32).max().unwrap_or(1);

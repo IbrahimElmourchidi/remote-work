@@ -5,6 +5,7 @@
 //!   rw notify "Build" "Passed" --tag build      same tag replaces the previous one
 //!   echo "long text" | rw notify "Report" -     body from stdin
 //!   rw status                                   is the agent running?
+//!   rw usage                                    data used by phones, live and this month
 //!
 //! Talks to the agent over localhost only; the agent refuses /api/notify
 //! from other machines.
@@ -14,10 +15,13 @@ use std::net::TcpStream;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use protocol::human_bytes as human;
+
 const USAGE: &str = "\
 Usage:
   rw notify <title> [body|-] [--tag <tag>]   send a message to your phone
   rw status                                  check the agent is running
+  rw usage                                   data used by each session and this month
 
 Body \"-\" reads the message text from stdin.
 Env: REMOTE_WORK_PORT overrides the port from the agent settings.";
@@ -27,6 +31,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("notify") | Some("n") => notify(&args[1..]),
         Some("status") => status(),
+        Some("usage") => usage(),
         Some("-h") | Some("--help") | Some("help") | None => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -76,6 +81,48 @@ fn status() -> Result<String, String> {
     let res = request("GET", "/api/info", None)?;
     let v: serde_json::Value = serde_json::from_str(&res).map_err(|_| format!("unexpected reply: {res}"))?;
     Ok(format!("Agent \"{}\" is running on port {}.", v["name"].as_str().unwrap_or("?"), port()))
+}
+
+fn usage() -> Result<String, String> {
+    let res = request("GET", "/api/usage", None)?;
+    let v: serde_json::Value = serde_json::from_str(&res).map_err(|_| format!("unexpected reply: {res}"))?;
+    let num = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+    let via = |v: &serde_json::Value| if v["internet"] == true { "internet" } else { "local network" };
+    let mut out = Vec::new();
+    for s in v["live"].as_array().into_iter().flatten() {
+        let t: protocol::TrafficInfo = serde_json::from_value(s["traffic"].clone()).unwrap_or_default();
+        out.push(format!(
+            "● {} ({}, {} min): sent {}, received {}, now {}/s, about {}/hour",
+            s["phone"].as_str().unwrap_or("?"),
+            via(s),
+            t.seconds / 60,
+            human(t.sent),
+            human(t.received),
+            human(t.sent_per_sec + t.received_per_sec),
+            human(t.bytes_per_hour()),
+        ));
+    }
+    if out.is_empty() {
+        out.push("No phone is connected.".into());
+    }
+    let m = &v["month"];
+    out.push(format!(
+        "This month: {} ({} through the internet)",
+        human(num(&m["sent"]) + num(&m["received"])),
+        human(num(&m["internet_sent"]) + num(&m["internet_received"])),
+    ));
+    out.push("Last sessions:".into());
+    for s in v["sessions"].as_array().into_iter().flatten().rev().take(10) {
+        out.push(format!(
+            "  {} ({}, {} min): sent {}, received {}",
+            s["phone"].as_str().unwrap_or("?"),
+            via(s),
+            num(&s["seconds"]) / 60,
+            human(num(&s["sent"])),
+            human(num(&s["received"])),
+        ));
+    }
+    Ok(out.join("\n"))
 }
 
 /// Port from REMOTE_WORK_PORT, else the agent's saved settings, else the default.

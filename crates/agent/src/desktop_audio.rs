@@ -21,6 +21,9 @@ mod imp {
 
     /// 20 ms of audio per message.
     const CHUNK_BYTES: usize = (SAMPLE_RATE as usize / 50) * CHANNELS as usize * 2;
+    /// Silence is sent for this many chunks (200 ms), so the phone plays the
+    /// end of a sound, and then not at all: it would cost 0.7 GB per hour.
+    const SILENT_CHUNKS: u32 = 10;
 
     pub fn availability() -> Result<(), String> {
         Command::new("parec")
@@ -60,7 +63,15 @@ mod imp {
                 .name("desktop-audio".into())
                 .spawn(move || {
                     let mut buf = vec![0u8; CHUNK_BYTES];
+                    let mut silent = 0;
                     while stdout.read_exact(&mut buf).is_ok() {
+                        silent = if buf.iter().all(|b| *b == 0) { silent + 1 } else { 0 };
+                        if silent > SILENT_CHUNKS {
+                            if out.is_closed() {
+                                break;
+                            }
+                            continue;
+                        }
                         let mut msg = Vec::with_capacity(1 + CHUNK_BYTES);
                         msg.push(BinKind::DesktopAudio as u8);
                         msg.extend_from_slice(&buf);

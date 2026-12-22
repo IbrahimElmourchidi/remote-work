@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../models/traffic.dart';
 import '../services/agent_connection.dart';
 import '../services/desktop_audio_player.dart';
 import '../services/mic_streamer.dart';
@@ -102,12 +103,16 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     conn.desktopAudioError.addListener(_onSoundError);
     _pumpFrames();
     conn.closed.then((_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Disconnected')),
-        );
-        Navigator.of(context).maybePop();
-      }
+      if (!mounted) return;
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive) return; // already leaving
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Disconnected')),
+      );
+      // Also closes an open sheet or menu, which `maybePop` would stop at.
+      Navigator.of(context)
+        ..popUntil((r) => r == route)
+        ..pop();
     });
   }
 
@@ -516,7 +521,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
           Positioned(
             top: MediaQuery.paddingOf(context).top + 8,
             left: 12,
-            child: _StatsChip(fps: _fps, latency: conn.latencyMs, name: conn.device.name),
+            child: _StatsChip(fps: _fps, conn: conn),
           ),
 
           // Toolbar.
@@ -608,16 +613,17 @@ class _DesktopPainter extends CustomPainter {
 }
 
 class _StatsChip extends StatelessWidget {
-  const _StatsChip({required this.fps, required this.latency, required this.name});
+  const _StatsChip({required this.fps, required this.conn});
   final int fps;
-  final ValueNotifier<int?> latency;
-  final String name;
+  final AgentConnection conn;
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<int?>(
-      valueListenable: latency,
-      builder: (context, ms, _) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([conn.latencyMs, conn.traffic]),
+      builder: (context, _) {
+        final ms = conn.latencyMs.value;
+        final t = conn.traffic.value;
         final color = ms == null
             ? Colors.grey
             : ms < 60
@@ -628,7 +634,7 @@ class _StatsChip extends StatelessWidget {
         return DecoratedBox(
           decoration: BoxDecoration(
             color: Colors.black.withValues(alpha: 0.55),
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(16),
           ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -636,8 +642,12 @@ class _StatsChip extends StatelessWidget {
               Icon(Icons.circle, size: 8, color: color),
               const SizedBox(width: 6),
               Text(
-                '$name · ${ms ?? '–'} ms · $fps fps',
-                style: const TextStyle(color: Colors.white, fontSize: 12),
+                [
+                  '${conn.device.name} · ${ms ?? '–'} ms · $fps fps',
+                  if (t != null)
+                    '↓ ${formatBytes(t.downloaded)}  ↑ ${formatBytes(t.uploaded)}  ·  ${formatBytes(t.bytesPerHour)}/hour',
+                ].join('\n'),
+                style: const TextStyle(color: Colors.white, fontSize: 12, height: 1.35),
               ),
             ]),
           ),
@@ -838,6 +848,19 @@ class _DisplaySheetState extends State<_DisplaySheet> {
           ),
           const SizedBox(height: 4),
           Text(_presets[selectedQuality].$2, style: text.bodySmall),
+          ValueListenableBuilder(
+            valueListenable: conn.traffic,
+            builder: (context, t, _) => t == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Text(
+                      'Using ${formatBytes(t.bytesPerSecond)}/s now. This session: ${formatBytes(t.downloaded + t.uploaded)} '
+                      'in ${t.seconds ~/ 60} min, about ${formatBytes(t.bytesPerHour)} per hour.',
+                      style: text.bodySmall,
+                    ),
+                  ),
+          ),
           ValueListenableBuilder(
             valueListenable: conn.monitors,
             builder: (context, mons, _) {

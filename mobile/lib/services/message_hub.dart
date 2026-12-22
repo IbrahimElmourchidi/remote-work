@@ -80,6 +80,9 @@ class MessageHub extends ChangeNotifier {
 
   LinkState stateOf(String deviceId) => _links[deviceId]?.state ?? LinkState.offline;
 
+  /// Whether the listening connection goes through the internet.
+  bool viaInternet(String deviceId) => _links[deviceId]?._conn?.endpoint.secure ?? false;
+
   Future<void> setBackground(bool on) async {
     _background = on;
     await _prefs.setBool('background_messages', on);
@@ -198,19 +201,15 @@ class _Link {
     _set(LinkState.connecting);
 
     final nearby = hub.discovery.byId(device.id);
-    final candidates = <(String, int)>{
-      if (nearby != null) for (final h in nearby.hosts) (h, nearby.port),
-      (device.host, device.port),
-    };
-
     AgentConnection? conn;
-    for (final (host, port) in candidates) {
+    for (final endpoint in device.endpoints(nearby)) {
       try {
         conn = await AgentConnection.listen(
-          host: host,
-          port: port,
+          endpoint,
+          deviceId: device.id,
           token: device.token,
           afterNotification: hub._lastId(device.id),
+          lanTimeout: device.lanTimeout(nearby),
         );
         break;
       } on AgentAuthException catch (e) {
@@ -235,6 +234,8 @@ class _Link {
     _attempt = 0;
     _conn = conn;
     _sub = conn.notifications.listen((n) => hub._onMessage(device, n));
+    conn.onPublicHost = (h) => hub.store.setPublicHost(device, h);
+    hub.store.setPublicHost(device, conn.device.publicHost);
     _set(LinkState.listening);
     conn.closed.then((_) {
       _sub?.cancel();

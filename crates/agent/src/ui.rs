@@ -13,6 +13,8 @@ use qrcode::QrCode;
 use crate::controller::{Controller, ServerStatus};
 use crate::diagnostics::{self, Fix, Level};
 use crate::state::is_valid_pin;
+use crate::tunnel::{self, Problem, TunnelStatus};
+use protocol::human_bytes as human;
 
 const BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x18);
 const CARD: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x24);
@@ -63,6 +65,8 @@ struct AgentApp {
     toast: Arc<Mutex<Option<Toast>>>,
     confirm_forget: Option<String>,
     message_edit: String,
+    token_edit: String,
+    domain_edit: String,
 }
 
 impl AgentApp {
@@ -82,6 +86,8 @@ impl AgentApp {
             toast: Arc::new(Mutex::new(None)),
             confirm_forget: None,
             message_edit: String::new(),
+            token_edit: String::new(),
+            domain_edit: cfg.ngrok_domain.clone().unwrap_or_default(),
             ctl,
         }
     }
@@ -184,12 +190,8 @@ impl AgentApp {
             let state = self.ctl.state.clone();
             let pin = state.current_pin();
             let fixed = state.is_fixed_pin();
-            let (id, _name) = {
-                let c = state.config.lock().unwrap();
-                (c.device_id.clone(), c.name.clone())
-            };
             let ip = crate::net::lan_ip().map(|i| i.to_string()).unwrap_or_else(|| "?".into());
-            let uri = format!("remotework://pair?host={ip}&port={port}&pin={pin}&id={id}");
+            let uri = state.pairing_uri(&ip, port);
 
             ui.horizontal(|ui| {
                 self.draw_qr(ui, &uri, 176.0);
@@ -229,6 +231,167 @@ impl AgentApp {
                 )
                 .color(DIM),
             );
+        });
+    }
+
+    fn remote_card(&mut self, ui: &mut Ui) {
+        let status = self.ctl.remote_status();
+        let cfg = self.ctl.state.config.lock().unwrap().clone();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "Access from anywhere");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &status {
+                    TunnelStatus::Off => pill(ui, DIM, "Off"),
+                    TunnelStatus::Starting => pill(ui, WARN, "Connecting…"),
+                    TunnelStatus::Reconnecting { .. } => pill(ui, WARN, "Reconnecting…"),
+                    TunnelStatus::Online { .. } => pill(ui, OK, "Online"),
+                    TunnelStatus::Failed(_) => pill(ui, BAD, "Needs attention"),
+                });
+            });
+            let note = |ui: &mut Ui, text: &str, color| {
+                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            };
+
+            let mut on = cfg.remote_access;
+            if ui.checkbox(&mut on, "Let my phone connect from outside this network").changed()
+                && let Err(e) = self.ctl.set_remote_access(on)
+            {
+                self.toast(format!("Could not save: {e}"), false);
+            }
+            if !cfg.remote_access {
+                note(ui, "Works on mobile data and any Wi-Fi, through a free ngrok account. No domain name or router setup needed.", DIM);
+                return;
+            }
+
+            let mut ask_token = false;
+            match &status {
+                TunnelStatus::Online { host } => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(host).monospace().color(TEXT));
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(host.clone());
+                            self.toast("Address copied", true);
+                        }
+                    });
+                    note(ui, "Phones already paired learn this address the next time they connect at home.", DIM);
+                }
+                TunnelStatus::Reconnecting { reason } => note(ui, reason, DIM),
+                TunnelStatus::Failed(p) => {
+                    note(ui, &p.message(), WARN);
+                    ask_token = matches!(p, Problem::NeedsToken | Problem::BadToken);
+                    ui.horizontal(|ui| {
+                        if *p == Problem::NotInstalled {
+                            ui.hyperlink_to("Get ngrok", tunnel::DOWNLOAD_URL);
+                        }
+                        if ask_token {
+                            ui.hyperlink_to("Get your authtoken", tunnel::TOKEN_URL);
+                        } else if ui.button("Try again").clicked() {
+                            self.ctl.apply_remote_access();
+                        }
+                    });
+                }
+                TunnelStatus::Off | TunnelStatus::Starting => {}
+            }
+            if ask_token {
+                self.token_row(ui, &cfg);
+            }
+
+            let month = self.ctl.state.usage.lock().unwrap().this_month();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                note(
+                    ui,
+                    &format!(
+                        "Used through the internet this month: {}. ngrok's free plan stops at 1 GB a month.",
+                        human(month.internet_sent + month.internet_received)
+                    ),
+                    if month.internet_sent > 800_000_000 { WARN } else { DIM },
+                );
+                ui.hyperlink_to("ngrok usage", tunnel::USAGE_URL);
+            });
+
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(RichText::new("ngrok settings").color(DIM)).show(ui, |ui| {
+                if !ask_token {
+                    self.token_row(ui, &cfg);
+                }
+                ui.label(RichText::new("Domain (optional, paid ngrok plans)").color(DIM));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.domain_edit)
+                            .hint_text("the one in your ngrok account")
+                            .desired_width(240.0),
+                    );
+                    let domain = tunnel::clean_domain(&self.domain_edit);
+                    let valid = domain.is_some() || self.domain_edit.trim().is_empty();
+                    if ui.add_enabled(valid && domain != cfg.ngrok_domain, primary_button("Save")).clicked() {
+                        self.save_ngrok(cfg.ngrok_authtoken.clone(), domain);
+                    }
+                });
+            });
+        });
+    }
+
+    fn token_row(&mut self, ui: &mut Ui, cfg: &crate::config::Config) {
+        ui.label(RichText::new("Authtoken").color(DIM));
+        ui.horizontal(|ui| {
+            let hint = if cfg.ngrok_authtoken.is_some() { "saved; paste a new one to replace it" } else { "paste it here" };
+            ui.add(TextEdit::singleline(&mut self.token_edit).password(true).hint_text(hint).desired_width(240.0));
+            let token = tunnel::clean_token(&self.token_edit);
+            if ui.add_enabled(token.is_some(), primary_button("Save")).clicked() {
+                self.save_ngrok(token, cfg.ngrok_domain.clone());
+                self.token_edit.clear();
+            }
+            if cfg.ngrok_authtoken.is_some() && ui.button("Remove").clicked() {
+                self.save_ngrok(None, cfg.ngrok_domain.clone());
+            }
+        });
+    }
+
+    fn save_ngrok(&mut self, token: Option<String>, domain: Option<String>) {
+        match self.ctl.set_ngrok(token, domain) {
+            Ok(()) => self.toast("ngrok settings saved", true),
+            Err(e) => self.toast(format!("Could not save: {e}"), false),
+        }
+    }
+
+    fn usage_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            section_title(ui, "Data usage");
+            let log = self.ctl.state.usage.lock().unwrap().clone();
+            let m = log.this_month();
+            ui.label(
+                RichText::new(format!(
+                    "This month: {} ({} through the internet)",
+                    human(m.sent + m.received),
+                    human(m.internet_sent + m.internet_received)
+                ))
+                .color(TEXT),
+            );
+            if log.sessions.is_empty() {
+                ui.label(RichText::new("Sessions appear here after a phone connects.").color(DIM));
+                return;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Last sessions (↑ sent to the phone, ↓ received from it)").small().color(DIM));
+            for s in log.sessions.iter().rev().take(8) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&s.phone).color(TEXT));
+                    ui.label(
+                        RichText::new(format!(
+                            "{}{}",
+                            duration(s.seconds),
+                            if s.internet { " · internet" } else { "" }
+                        ))
+                        .color(DIM),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let at = UNIX_EPOCH + Duration::from_secs(s.started);
+                        ui.label(RichText::new(diagnostics::ago(at)).small().color(DIM));
+                        ui.label(RichText::new(format!("↑ {}  ↓ {}", human(s.sent), human(s.received))).color(TEXT));
+                    });
+                });
+            }
         });
     }
 
@@ -325,8 +488,28 @@ impl AgentApp {
                         dot(ui, OK);
                         ui.label(RichText::new(&s.name).strong().color(TEXT));
                         ui.label(
-                            RichText::new(format!("{} · since {}", s.peer.ip(), diagnostics::ago(s.since)))
-                                .color(DIM),
+                            RichText::new(format!(
+                                "{}{} · {}",
+                                s.peer,
+                                if s.internet { " (internet)" } else { "" },
+                                diagnostics::ago(s.since)
+                            ))
+                            .color(DIM),
+                        );
+                    });
+                    let t = s.traffic.info();
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(format!("↑ {}   ↓ {}", human(t.sent), human(t.received))).strong().color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "now {}/s · about {} per hour",
+                                human(t.sent_per_sec + t.received_per_sec),
+                                human(t.bytes_per_hour())
+                            ))
+                            .color(DIM),
                         );
                     });
                 }
@@ -462,7 +645,7 @@ impl AgentApp {
                     ui.horizontal(|ui| {
                         dot(ui, OK);
                         ui.label(RichText::new(&s.name).strong().color(TEXT));
-                        ui.label(RichText::new(format!("listening · {}", s.peer.ip())).color(DIM));
+                        ui.label(RichText::new(format!("listening · {}", s.peer)).color(DIM));
                     });
                 }
             }
@@ -634,6 +817,11 @@ impl AgentApp {
 }
 
 impl eframe::App for AgentApp {
+    // Quitting from the macOS menu ends the process without returning to `main`.
+    fn on_exit(&mut self) {
+        self.ctl.shutdown();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.run_checks(&ctx, false);
@@ -648,8 +836,10 @@ impl eframe::App for AgentApp {
                     self.header(ui);
                     ui.add_space(14.0);
                     self.pair_card(ui);
+                    self.remote_card(ui);
                     self.checks_card(ui);
                     self.devices_card(ui);
+                    self.usage_card(ui);
                     self.mic_card(ui);
                     self.messages_card(ui);
                     self.settings_card(ui);
@@ -713,6 +903,14 @@ fn open_path(path: &std::path::Path) {
     let cmd = "explorer";
     if let Err(e) = std::process::Command::new(cmd).arg(path).spawn() {
         tracing::warn!("could not open {}: {e}", path.display());
+    }
+}
+
+fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
     }
 }
 

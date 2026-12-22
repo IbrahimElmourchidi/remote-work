@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
 
 import '../models/device.dart';
+import '../models/traffic.dart';
 
 /// One video frame from the agent (see `crates/protocol` for the layout).
 class Frame {
@@ -49,20 +50,32 @@ class AgentAuthException implements Exception {
   String toString() => switch (reason) {
         'wrong_pin' => 'Wrong PIN',
         'unknown_token' => 'This computer no longer recognizes this phone. Pair again.',
-        'locked' => 'Too many wrong PINs. Pairing is locked for 5 minutes.',
+        'locked' => 'Too many wrong PINs. Wait a few minutes, then try again.',
+        'qr_needed' => 'From outside the network, pair by scanning the QR code instead of typing the PIN.',
         _ => 'Authentication failed ($reason)',
       };
 }
 
+/// The computer did not answer at an address; the message says what to check.
+class AgentUnreachableException implements Exception {
+  AgentUnreachableException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// A live remote-control session with one agent.
 class AgentConnection {
-  AgentConnection._(this._channel, this.host, this.port);
+  AgentConnection._(this._channel, this.endpoint);
 
   final IOWebSocketChannel _channel;
-  final String host;
-  final int port;
+  final Endpoint endpoint;
 
   late final DeviceInfo device;
+
+  /// Called when the computer's internet address changes (null = turned off).
+  void Function(String? host)? onPublicHost;
 
   /// Set only when this connection was created by pairing.
   String? newToken;
@@ -82,6 +95,9 @@ class AgentConnection {
   final monitors = ValueNotifier<List<MonitorInfo>>(const []);
   final activeMonitor = ValueNotifier<int>(0);
   final latencyMs = ValueNotifier<int?>(null);
+
+  /// Data used so far; stays null with agents that don't report it.
+  final traffic = ValueNotifier<Traffic?>(null);
 
   final _closed = Completer<void>();
   Future<void> get closed => _closed.future;
@@ -110,62 +126,113 @@ class AgentConnection {
     }
   }
 
-  static Future<AgentConnection> pair({
-    required String host,
-    required int port,
-    required String pin,
-  }) async {
-    return _open(host, port, {
+  /// [key] is the one-time secret from the QR code; it also works over the internet.
+  static Future<AgentConnection> pair(Endpoint endpoint, {required String pin, String? key}) async {
+    return _open(endpoint, {
       't': 'pair',
       'pin': pin.trim(),
       'client_name': await _clientName(),
+      'key': ?key,
     });
   }
 
-  static Future<AgentConnection> auth({
-    required String host,
-    required int port,
+  static Future<AgentConnection> auth(
+    Endpoint endpoint, {
+    required String deviceId,
     required String token,
-  }) =>
-      _open(host, port, {'t': 'auth', 'token': token});
+    Duration lanTimeout = const Duration(seconds: 4),
+  }) async {
+    await _checkIdentity(endpoint, deviceId, lanTimeout);
+    return _open(endpoint, {'t': 'auth', 'token': token});
+  }
 
   /// Messages-only connection: no video or sound, keep-alive every 30 s.
-  static Future<AgentConnection> listen({
-    required String host,
-    required int port,
+  static Future<AgentConnection> listen(
+    Endpoint endpoint, {
+    required String deviceId,
     required String token,
     required int afterNotification,
-  }) =>
-      _open(
-        host,
-        port,
-        {'t': 'auth', 'token': token, 'mode': 'notify', 'after_notification': afterNotification},
-        lightweight: true,
+    Duration lanTimeout = const Duration(seconds: 4),
+  }) async {
+    await _checkIdentity(endpoint, deviceId, lanTimeout);
+    return _open(
+      endpoint,
+      {'t': 'auth', 'token': token, 'mode': 'notify', 'after_notification': afterNotification},
+      lightweight: true,
+    );
+  }
+
+  static AgentUnreachableException _lanUnreachable(Endpoint e) => AgentUnreachableException(
+        'Could not reach ${e.host}:${e.port}. Make sure the agent is open on the computer, '
+        'and check "Network access" in its Status list.',
       );
 
+  /// On someone else's Wi-Fi, another device may have the address our computer
+  /// has at home. Ask who it is before sending it the token.
+  static Future<void> _checkIdentity(Endpoint e, String deviceId, Duration timeout) async {
+    if (e.secure) return; // the address belongs to the user's own account
+    final client = HttpClient()..connectionTimeout = timeout;
+    final String? id;
+    try {
+      final req = await client.getUrl(Uri(scheme: 'http', host: e.host, port: e.port, path: '/api/info')).timeout(timeout);
+      final res = await req.close().timeout(timeout);
+      final body = await res.transform(utf8.decoder).join().timeout(timeout);
+      id = (jsonDecode(body) as Map<String, dynamic>)['device_id'] as String?;
+    } catch (_) {
+      throw _lanUnreachable(e);
+    } finally {
+      client.close(force: true);
+    }
+    if (id != deviceId) {
+      throw AgentUnreachableException('${e.host}:${e.port} is a different computer now.');
+    }
+  }
+
+  /// ngrok answers with an error code when it can't reach the computer.
+  static Future<AgentUnreachableException> _internetUnreachable(Endpoint e) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    String? code;
+    try {
+      final req = await client.getUrl(Uri(scheme: 'https', host: e.host, path: '/ws'));
+      final res = await req.close().timeout(const Duration(seconds: 5));
+      code = res.headers.value('ngrok-error-code');
+      await res.drain<void>();
+    } catch (_) {
+      return AgentUnreachableException('Could not reach the computer. Check that this phone is online.');
+    } finally {
+      client.close(force: true);
+    }
+    return AgentUnreachableException(switch (code) {
+      'ERR_NGROK_3200' => 'The computer is off, or "Access from anywhere" is not running on it.',
+      'ERR_NGROK_725' || 'ERR_NGROK_727' => 'Your ngrok plan has reached its limit for this month.',
+      null => 'The computer did not answer over the internet.',
+      _ => 'ngrok could not reach the computer ($code).',
+    });
+  }
+
   static Future<AgentConnection> _open(
-    String host,
-    int port,
+    Endpoint endpoint,
     Map<String, dynamic> hello, {
     bool lightweight = false,
   }) async {
-    final h = host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
     final channel = IOWebSocketChannel.connect(
-      Uri.parse('ws://$h:$port/ws'),
-      connectTimeout: const Duration(seconds: 4),
+      Uri(
+        scheme: endpoint.secure ? 'wss' : 'ws',
+        host: endpoint.host,
+        port: endpoint.port,
+        path: '/ws',
+      ),
+      connectTimeout: Duration(seconds: endpoint.secure ? 10 : 4),
       pingInterval: Duration(seconds: lightweight ? 30 : 5),
     );
     try {
-      await channel.ready.timeout(const Duration(seconds: 5));
+      await channel.ready.timeout(Duration(seconds: endpoint.secure ? 11 : 5));
     } catch (e) {
       channel.sink.close();
-      throw SocketException(
-        'Could not reach $host:$port. Make sure the agent is open on the computer, '
-        'and check "Network access" in its Status list.',
-      );
+      throw endpoint.secure ? await _internetUnreachable(endpoint) : _lanUnreachable(endpoint);
     }
 
-    final conn = AgentConnection._(channel, host, port);
+    final conn = AgentConnection._(channel, endpoint);
     final authDone = Completer<void>();
 
     channel.stream.listen(
@@ -209,10 +276,12 @@ class AgentConnection {
     }
     switch (m['t']) {
       case 'paired':
+        if (authDone.isCompleted) return;
         newToken = m['token'] as String;
         device = DeviceInfo.fromJson(m['device'] as Map<String, dynamic>);
         authDone.complete();
       case 'auth_ok':
+        if (authDone.isCompleted) return;
         device = DeviceInfo.fromJson(m['device'] as Map<String, dynamic>);
         authDone.complete();
       case 'auth_error':
@@ -224,6 +293,10 @@ class AgentConnection {
             .map((e) => MonitorInfo.fromJson(e as Map<String, dynamic>))
             .toList();
         activeMonitor.value = m['active'] as int? ?? 0;
+      case 'traffic':
+        traffic.value = Traffic.fromJson(m);
+      case 'public_address':
+        onPublicHost?.call(m['host'] as String?);
       case 'desktop_audio':
         desktopAudioError.value = null;
         _desktopAudioFormat.add((m['sample_rate'] as int, m['channels'] as int));

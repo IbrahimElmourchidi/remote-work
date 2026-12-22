@@ -1,3 +1,10 @@
+/// One way to reach an agent: `ws://` on the local network, or `wss://`
+/// through its internet address.
+typedef Endpoint = ({String host, int port, bool secure});
+
+Endpoint lanEndpoint(String host, int port) => (host: host, port: port, secure: false);
+Endpoint internetEndpoint(String host) => (host: host, port: 443, secure: true);
+
 /// A computer the phone has paired with. Persisted in secure storage.
 class SavedDevice {
   SavedDevice({
@@ -8,6 +15,7 @@ class SavedDevice {
     required this.port,
     required this.token,
     required this.lastUsed,
+    this.publicHost,
   });
 
   final String id;
@@ -17,6 +25,9 @@ class SavedDevice {
   /// Last LAN address that worked. Refreshed from mDNS when the IP changes.
   String host;
   int port;
+
+  /// Internet address, when remote access is on. Kept up to date by the agent.
+  String? publicHost;
 
   /// Secret issued by the agent at pairing time.
   String token;
@@ -30,6 +41,7 @@ class SavedDevice {
         port: j['port'] as int,
         token: j['token'] as String,
         lastUsed: j['lastUsed'] as int? ?? 0,
+        publicHost: j['publicHost'] as String?,
       );
 
   Map<String, dynamic> toJson() => {
@@ -40,21 +52,39 @@ class SavedDevice {
         'port': port,
         'token': token,
         'lastUsed': lastUsed,
+        if (publicHost != null) 'publicHost': publicHost,
       };
+
+  /// Where to look for this computer, best first: the address seen on the
+  /// local network right now (DHCP may have changed it), the last local
+  /// address that worked, then the internet.
+  List<Endpoint> endpoints(NearbyAgent? nearby) => <Endpoint>{
+        if (nearby != null)
+          for (final h in nearby.hosts) lanEndpoint(h, nearby.port),
+        lanEndpoint(host, port),
+        if (publicHost != null) internetEndpoint(publicHost!),
+      }.toList();
+
+  /// Away from home a local address never answers; don't wait long for it
+  /// when there is another way in.
+  Duration lanTimeout(NearbyAgent? nearby) =>
+      nearby == null && publicHost != null ? const Duration(milliseconds: 1500) : const Duration(seconds: 4);
 }
 
 /// Identity of an agent, as sent in `paired` / `auth_ok`.
 class DeviceInfo {
-  const DeviceInfo({required this.id, required this.name, required this.os});
+  const DeviceInfo({required this.id, required this.name, required this.os, this.publicHost});
 
   final String id;
   final String name;
   final String os;
+  final String? publicHost;
 
   factory DeviceInfo.fromJson(Map<String, dynamic> j) => DeviceInfo(
         id: j['device_id'] as String,
         name: j['name'] as String,
         os: j['os'] as String? ?? '',
+        publicHost: j['public_host'] as String?,
       );
 }
 

@@ -83,13 +83,15 @@ fn apply(enigo: &mut Enigo, cmd: InputCmd) -> enigo::InputResult<()> {
         }
         InputEvent::Key { key, modifiers } => {
             let mods: Vec<Key> = modifiers.iter().map(modifier_key).collect();
+            let mut res = Ok(());
             for k in &mods {
-                enigo.key(*k, Direction::Press)?;
+                res = res.and_then(|()| enigo.key(*k, Direction::Press));
             }
-            let res = enigo.key(named_key(&key), Direction::Click);
-            // Always release modifiers, even if the main key failed.
+            res = res.and_then(|()| enigo.key(named_key(&key), Direction::Click));
+            // Always release every modifier, even if something above failed.
             for k in mods.iter().rev() {
-                enigo.key(*k, Direction::Release)?;
+                let released = enigo.key(*k, Direction::Release);
+                res = res.and(released);
             }
             res
         }
