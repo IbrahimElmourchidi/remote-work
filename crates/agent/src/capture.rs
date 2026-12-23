@@ -4,9 +4,10 @@
 //! and at most `MAX_IN_FLIGHT` frames are unacknowledged. On a slow mobile
 //! link this keeps latency low (frames are dropped at the source rather than
 //! queued in the network). Identical frames are skipped entirely, and when
-//! only part of the screen changed, only that part is sent.
+//! only part of the screen changed, only that part is sent. An optional data
+//! limit is kept the same way: by sending fewer frames.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,11 +15,12 @@ use enigo::{Enigo, Mouse, Settings};
 use protocol::{BinKind, MonitorInfo};
 use xcap::Monitor;
 
-use crate::input::Rect;
+use crate::app_window::{Lost, Windows};
+use crate::input::{Rect, View};
 
 const MAX_IN_FLIGHT: u32 = 2;
-/// `Shared::active_monitor` value meaning "all monitors side by side".
-pub const ALL_MONITORS: usize = usize::MAX;
+/// Older phone apps don't say how they want the video; start without them after this.
+const START_ANYWAY: Duration = Duration::from_secs(2);
 const IDLE_POLL: Duration = Duration::from_millis(40);
 /// Changes are found per square of this many pixels. A multiple of 16, the
 /// largest JPEG block, so the parts join without visible seams.
@@ -31,35 +33,51 @@ pub struct StreamSettings {
     pub max_fps: u32,
     /// Send only the changed parts of the picture.
     pub patches: bool,
+    /// WebP instead of JPEG.
+    pub webp: bool,
+    /// 0 = no limit.
+    pub max_bytes_per_sec: u32,
+}
+
+/// What to capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Monitor(usize),
+    /// Side by side in one picture.
+    AllMonitors,
+    Window(u32),
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        Self { max_width: 1600, quality: 70, max_fps: 30, patches: false }
+        Self { max_width: 1600, quality: 70, max_fps: 30, patches: false, webp: false, max_bytes_per_sec: 0 }
     }
 }
 
 /// State shared between the WebSocket session and its capture thread.
 pub struct Shared {
     pub settings: Mutex<StreamSettings>,
-    pub active_monitor: AtomicUsize,
+    pub source: Mutex<Source>,
+    /// The phone has said how it wants the video.
+    pub ready: AtomicBool,
     /// Set when the next frame must be sent even if the screen is unchanged.
     pub force_frame: AtomicBool,
     /// Video paused by the phone (app in background): capture nothing.
     pub paused: AtomicBool,
-    /// Desktop area of the last picture sent. Touches are relative to what the
-    /// phone shows, so this stays right when screens or resolutions change.
-    pub view: Mutex<Rect>,
+    /// What the last picture sent shows. Touches are relative to what the phone
+    /// shows, so this stays right when screens or windows change.
+    pub view: Mutex<View>,
 }
 
 impl Shared {
-    pub fn new(view: Rect) -> Arc<Self> {
+    pub fn new(area: Rect) -> Arc<Self> {
         Arc::new(Self {
             settings: Mutex::new(StreamSettings::default()),
-            active_monitor: AtomicUsize::new(0),
+            source: Mutex::new(Source::Monitor(0)),
+            ready: AtomicBool::new(false),
             force_frame: AtomicBool::new(true),
             paused: AtomicBool::new(false),
-            view: Mutex::new(view),
+            view: Mutex::new(View { area, window: None }),
         })
     }
 }
@@ -84,14 +102,51 @@ pub fn list_monitors() -> anyhow::Result<(Vec<MonitorInfo>, Vec<Rect>)> {
     Ok((infos, rects))
 }
 
+/// Keeps the average data rate under a limit. Unused data adds up to a small
+/// reserve, so the first pictures after a quiet moment are not held back.
+struct Budget {
+    left: f64,
+    at: Instant,
+}
+
+impl Budget {
+    const RESERVE: f64 = 600_000.0;
+
+    fn new(now: Instant) -> Self {
+        Self { left: Self::RESERVE, at: now }
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        self.left -= bytes as f64;
+    }
+
+    /// How long to wait before the next picture may be sent.
+    fn wait(&mut self, bytes_per_sec: u32, now: Instant) -> Duration {
+        let rate = bytes_per_sec as f64;
+        self.left = (self.left + now.duration_since(self.at).as_secs_f64() * rate).min(Self::RESERVE);
+        self.at = now;
+        if bytes_per_sec == 0 {
+            self.left = Self::RESERVE;
+        }
+        if self.left >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-self.left / rate) }
+    }
+}
+
 /// Runs until the session ends (credit channel closed or frame sink closed).
+/// `window_closed` is called when the window being shown is gone and the main
+/// screen takes its place.
 pub fn run(
     shared: Arc<Shared>,
     credits: mpsc::Receiver<()>,
     frames: tokio::sync::mpsc::Sender<Vec<u8>>,
+    window_closed: impl Fn(),
 ) {
     let cursor = Enigo::new(&Settings::default()).ok();
     let mut monitors = sorted_monitors();
+    let mut windows: Option<Windows> = None;
+    let mut window_failures = 0;
+    let mut budget = Budget::new(Instant::now());
+    let started = Instant::now();
 
     let mut credit = MAX_IN_FLIGHT;
     let mut frame_id: u32 = 0;
@@ -99,6 +154,7 @@ pub fn run(
     // The picture the phone has now, at the size it was sent.
     let mut shown = image::RgbaImage::new(0, 0);
     let mut last_cursor = (f32::NAN, f32::NAN);
+    let mut last_view = View::default();
     let mut last_sent = Instant::now() - Duration::from_secs(1);
 
     loop {
@@ -121,6 +177,10 @@ pub fn run(
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
+        if !shared.ready.load(Ordering::Relaxed) && started.elapsed() < START_ANYWAY {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
 
         let settings = *shared.settings.lock().unwrap();
         let min_interval = Duration::from_millis(1000 / settings.max_fps.clamp(1, 60) as u64);
@@ -128,8 +188,14 @@ pub fn run(
         if since < min_interval {
             std::thread::sleep(min_interval - since);
         }
+        // A new view is shown at once; everything else waits for its share.
+        let wait = budget.wait(settings.max_bytes_per_sec, Instant::now());
+        if !wait.is_zero() && !shared.force_frame.load(Ordering::Relaxed) {
+            std::thread::sleep(wait.min(Duration::from_millis(100)));
+            continue;
+        }
 
-        let idx = shared.active_monitor.load(Ordering::Relaxed);
+        let source = *shared.source.lock().unwrap();
         if monitors.is_empty() {
             tracing::error!("no monitors found");
             std::thread::sleep(Duration::from_secs(1));
@@ -137,7 +203,40 @@ pub fn run(
             continue;
         }
 
-        let (img, view) = match capture_view(&monitors, idx) {
+        let captured = match source {
+            Source::Window(id) => match capture_window(&mut windows, id) {
+                Ok((img, area)) => {
+                    window_failures = 0;
+                    Ok((img, View { area, window: Some(id) }))
+                }
+                Err(Lost::Hidden) => {
+                    // The phone keeps the last picture; touching it brings the window back.
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                Err(Lost::Failed(e)) if window_failures < 10 => {
+                    tracing::debug!("window capture failed: {e}");
+                    window_failures += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(_) => {
+                    window_failures = 0;
+                    let mut s = shared.source.lock().unwrap();
+                    // Unless the phone chose something else meanwhile.
+                    if *s == source {
+                        *s = Source::Monitor(0);
+                        shared.force_frame.store(true, Ordering::Relaxed);
+                        drop(s);
+                        window_closed();
+                    }
+                    continue;
+                }
+            },
+            Source::Monitor(i) => capture_monitors(&monitors, Some(i)),
+            Source::AllMonitors => capture_monitors(&monitors, None),
+        };
+        let (img, view) = match captured {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("capture failed: {e}");
@@ -148,18 +247,20 @@ pub fn run(
             }
         };
 
-        let (cx, cy) = cursor_pos(cursor.as_ref(), view);
+        let (cx, cy) = cursor_pos(cursor.as_ref(), view.area);
         let forced = shared.force_frame.swap(false, Ordering::Relaxed);
         let unchanged = img.as_raw() == &last_raw;
         let cursor_moved = (cx - last_cursor.0).abs() > 1e-4 || (cy - last_cursor.1).abs() > 1e-4
-            || last_cursor.0.is_nan();
+            || last_cursor.0.is_nan()
+            // The window moved: later touches must land in its new place.
+            || view != last_view;
         if unchanged && !forced && !cursor_moved {
             std::thread::sleep(IDLE_POLL);
             continue;
         }
 
         let mut enc_settings = settings;
-        if idx == ALL_MONITORS {
+        if source == Source::AllMonitors {
             // Several screens in one picture: allow more pixels so text stays readable.
             enc_settings.max_width = settings.max_width.saturating_mul(monitors.len().min(3) as u32);
         }
@@ -187,10 +288,10 @@ pub fn run(
         }
 
         frame_id = frame_id.wrapping_add(1);
-        let msg = match message(&shown, parts.as_deref(), frame_id, (cx, cy), enc_settings.quality) {
+        let msg = match message(&shown, parts.as_deref(), frame_id, (cx, cy), &enc_settings) {
             Ok(m) => m,
             Err(e) => {
-                tracing::warn!("jpeg encode failed: {e}");
+                tracing::warn!("encoding failed: {e}");
                 // The phone missed this change: start over with a whole picture.
                 shared.force_frame.store(true, Ordering::Relaxed);
                 std::thread::sleep(IDLE_POLL);
@@ -199,7 +300,9 @@ pub fn run(
         };
         last_raw = img.into_raw();
         last_cursor = (cx, cy);
+        last_view = view;
         *shared.view.lock().unwrap() = view;
+        budget.spend(msg.len());
 
         if frames.blocking_send(msg).is_err() {
             return;
@@ -286,7 +389,7 @@ fn message(
     parts: Option<&[Area]>,
     frame_id: u32,
     cursor: (f32, f32),
-    quality: u8,
+    settings: &StreamSettings,
 ) -> anyhow::Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(64 * 1024);
     msg.push(if parts.is_some() { BinKind::Patch } else { BinKind::Video } as u8);
@@ -295,7 +398,7 @@ fn message(
     msg.extend_from_slice(&cursor.1.to_le_bytes());
     let (w, h) = (img.width() as usize, img.height() as usize);
     let Some(parts) = parts else {
-        jpeg(&mut msg, img.as_raw(), w, h, quality)?;
+        encode(&mut msg, img.as_raw(), w, h, settings)?;
         return Ok(msg);
     };
     for n in [w, h, parts.len()] {
@@ -312,15 +415,26 @@ fn message(
         msg.extend_from_slice(&(a.y as u16).to_le_bytes());
         let length_at = msg.len();
         msg.extend_from_slice(&[0; 4]);
-        jpeg(&mut msg, &pixels, a.w, a.h, quality)?;
+        encode(&mut msg, &pixels, a.w, a.h, settings)?;
         let length = (msg.len() - length_at - 4) as u32;
         msg[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
     }
     Ok(msg)
 }
 
-fn jpeg(out: &mut Vec<u8>, rgba: &[u8], w: usize, h: usize, quality: u8) -> anyhow::Result<()> {
-    let enc = jpeg_encoder::Encoder::new(out, quality.clamp(20, 95));
+fn encode(out: &mut Vec<u8>, rgba: &[u8], w: usize, h: usize, settings: &StreamSettings) -> anyhow::Result<()> {
+    if settings.webp {
+        let mut config = webp::WebPConfig::new().map_err(|_| anyhow::anyhow!("WebP is not available"))?;
+        config.quality = settings.quality.clamp(5, 95) as f32;
+        // Slower methods make the picture 3% smaller for twice the time.
+        config.method = 2;
+        let picture = webp::Encoder::from_rgba(rgba, w as u32, h as u32)
+            .encode_advanced(&config)
+            .map_err(|e| anyhow::anyhow!("WebP: {e:?}"))?;
+        out.extend_from_slice(&picture);
+        return Ok(());
+    }
+    let enc = jpeg_encoder::Encoder::new(out, settings.quality.clamp(20, 95));
     enc.encode(rgba, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)?;
     Ok(())
 }
@@ -351,12 +465,20 @@ fn union_rect(rects: &[Rect]) -> Rect {
     Rect { x: x0, y: y0, w: (x1 - x0).max(1) as u32, h: (y1 - y0).max(1) as u32 }
 }
 
-/// Captures one monitor, or all of them laid out as on the desktop.
-/// Returns the picture and the desktop area it covers.
-fn capture_view(monitors: &[Monitor], idx: usize) -> anyhow::Result<(image::RgbaImage, Rect)> {
-    if idx != ALL_MONITORS || monitors.len() == 1 {
-        let m = monitors.get(idx).unwrap_or(&monitors[0]);
-        return Ok((m.capture_image()?, rect_of(m)?));
+fn capture_window(windows: &mut Option<Windows>, id: u32) -> Result<(image::RgbaImage, Rect), Lost> {
+    let w = match windows {
+        Some(w) => w,
+        None => windows.insert(Windows::connect().map_err(Lost::Failed)?),
+    };
+    w.capture(id)
+}
+
+/// Captures one monitor, or all of them (`None`) laid out as on the desktop.
+fn capture_monitors(monitors: &[Monitor], index: Option<usize>) -> anyhow::Result<(image::RgbaImage, View)> {
+    let view = |area| View { area, window: None };
+    if index.is_some() || monitors.len() == 1 {
+        let m = monitors.get(index.unwrap_or(0)).unwrap_or(&monitors[0]);
+        return Ok((m.capture_image()?, view(rect_of(m)?)));
     }
     let rects = monitors.iter().map(rect_of).collect::<anyhow::Result<Vec<_>>>()?;
     let bbox = union_rect(&rects);
@@ -365,7 +487,7 @@ fn capture_view(monitors: &[Monitor], idx: usize) -> anyhow::Result<(image::Rgba
         let img = m.capture_image()?;
         image::imageops::replace(&mut canvas, &img, (r.x - bbox.x) as i64, (r.y - bbox.y) as i64);
     }
-    Ok((canvas, bbox))
+    Ok((canvas, view(bbox)))
 }
 
 #[cfg(test)]
@@ -411,13 +533,41 @@ mod tests {
 
     #[test]
     fn a_moved_cursor_costs_a_few_bytes() {
-        let img = image::RgbaImage::new(W, H);
-        let msg = message(&img, Some(&[]), 7, (0.5, 0.25), 70).unwrap();
+        let img = image::RgbaImage::from_pixel(W, H, image::Rgba([40, 80, 120, 255]));
+        let jpeg = StreamSettings::default();
+        let tile = [Area { x: 64, y: 0, w: 64, h: 64 }];
+        let msg = message(&img, Some(&[]), 7, (0.5, 0.25), &jpeg).unwrap();
         assert_eq!(msg.len(), protocol::VIDEO_HEADER_LEN + 6);
         assert_eq!(msg[0], BinKind::Patch as u8);
-        let part = message(&img, Some(&[Area { x: 64, y: 0, w: 64, h: 64 }]), 7, (0.5, 0.25), 70).unwrap();
+        let part = message(&img, Some(&tile), 7, (0.5, 0.25), &jpeg).unwrap();
         let len = u32::from_le_bytes(part[23..27].try_into().unwrap()) as usize;
         assert_eq!(part.len(), 27 + len);
         assert_eq!(part[27..29], [0xFF, 0xD8]);
+        let webp = StreamSettings { webp: true, ..jpeg };
+        let small = message(&img, Some(&tile), 7, (0.5, 0.25), &webp).unwrap();
+        assert_eq!((&small[27..31], &small[35..39]), (&b"RIFF"[..], &b"WEBP"[..]));
+        assert!(small.len() < part.len(), "{} < {}", small.len(), part.len());
+    }
+
+    #[test]
+    fn the_data_limit_holds_over_an_hour() {
+        let start = Instant::now();
+        let mut budget = Budget::new(start);
+        let (rate, picture) = (27_000, 60_000);
+        let (mut now, mut sent, mut in_first_second) = (start, 0usize, 0);
+        while now < start + Duration::from_secs(3600) {
+            let wait = budget.wait(rate, now);
+            if wait.is_zero() {
+                budget.spend(picture);
+                sent += picture;
+                in_first_second += (now < start + Duration::from_secs(1)) as u32;
+            }
+            now += wait.max(Duration::from_millis(33)); // a screen that never rests
+        }
+        let limit = rate as usize * 3600 + Budget::RESERVE as usize + picture;
+        assert!(sent <= limit, "{sent} <= {limit}");
+        assert!(sent > limit * 9 / 10, "and is used: {sent}");
+        assert!(in_first_second >= 10, "short bursts stay smooth: {in_first_second}");
+        assert!(budget.wait(0, now).is_zero(), "0 = no limit");
     }
 }

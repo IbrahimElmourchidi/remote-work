@@ -33,6 +33,8 @@ pub struct Traffic {
     since: Instant,
     /// (time, sent, received), oldest first; filled by `sample`.
     samples: Mutex<VecDeque<(Instant, u64, u64)>>,
+    /// (sent, received) already added to the month by `take_new`.
+    logged: Mutex<(u64, u64)>,
 }
 
 impl Traffic {
@@ -43,7 +45,15 @@ impl Traffic {
             received: AtomicU64::new(0),
             since,
             samples: Mutex::new(VecDeque::from([(since, 0, 0)])),
+            logged: Mutex::new((0, 0)),
         })
+    }
+
+    /// Bytes (sent, received) since the last call.
+    pub fn take_new(&self) -> (u64, u64) {
+        let now = (self.sent.load(Ordering::Relaxed), self.received.load(Ordering::Relaxed));
+        let old = std::mem::replace(&mut *self.logged.lock().unwrap(), now);
+        (now.0 - old.0, now.1 - old.1)
     }
 
     /// Records a point for the speed calculation; call about once a second.
@@ -226,19 +236,24 @@ impl UsageLog {
         let old = self.sessions.iter().position(|o| o.id == s.id);
         let (had_sent, had_received) = old.map(|i| (self.sessions[i].sent, self.sessions[i].received)).unwrap_or((0, 0));
         let (sent, received) = (s.sent.saturating_sub(had_sent), s.received.saturating_sub(had_received));
-        let m = self.months.entry(month_key(now_secs)).or_default();
-        m.sent += sent;
-        m.received += received;
-        if s.internet {
-            m.internet_sent += sent;
-            m.internet_received += received;
-        }
+        self.add(sent, received, s.internet, now_secs);
         match old {
             Some(i) => self.sessions[i] = s,
             None => self.sessions.push(s),
         }
         if self.sessions.len() > MAX_SESSIONS {
             self.sessions.drain(..self.sessions.len() - MAX_SESSIONS);
+        }
+    }
+
+    /// Counts data in the month only, e.g. of phones waiting for messages.
+    pub fn add(&mut self, sent: u64, received: u64, internet: bool, now_secs: u64) {
+        let m = self.months.entry(month_key(now_secs)).or_default();
+        m.sent += sent;
+        m.received += received;
+        if internet {
+            m.internet_sent += sent;
+            m.internet_received += received;
         }
     }
 
@@ -274,6 +289,8 @@ mod tests {
         client.await.unwrap();
         let i = s.traffic.info();
         assert_eq!((i.sent, i.received), (300_000, 12_345));
+        assert_eq!(s.traffic.take_new(), (300_000, 12_345));
+        assert_eq!(s.traffic.take_new(), (0, 0));
     }
 
     #[test]

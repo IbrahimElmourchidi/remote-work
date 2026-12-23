@@ -8,8 +8,10 @@ use std::sync::mpsc;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use protocol::{ButtonAction, InputEvent, Modifier, MouseButton, NamedKey};
 
-/// Geometry of a monitor in global desktop coordinates.
-#[derive(Debug, Clone, Copy, Default)]
+use crate::app_window::Windows;
+
+/// An area of the desktop, in global coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -17,9 +19,18 @@ pub struct Rect {
     pub h: u32,
 }
 
-pub struct InputCmd {
-    pub event: InputEvent,
-    pub monitor: Rect,
+/// What the phone is looking at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct View {
+    pub area: Rect,
+    /// Set when only this window is shown: input must not reach any other.
+    pub window: Option<u32>,
+}
+
+pub enum InputCmd {
+    Event { event: InputEvent, view: View },
+    /// Bring a window to the front.
+    Focus(u32),
 }
 
 pub type InputTx = mpsc::Sender<InputCmd>;
@@ -38,8 +49,30 @@ pub fn spawn() -> InputTx {
                     return;
                 }
             };
+            let windows = Windows::connect().map_err(|e| tracing::warn!("windows can't be controlled: {e}")).ok();
+            let front = |id, at| windows.as_ref().is_some_and(|w| w.bring_to_front(id, at));
             for cmd in rx {
-                if let Err(e) = apply(&mut enigo, cmd) {
+                let (event, view) = match cmd {
+                    InputCmd::Event { event, view } => (event, view),
+                    InputCmd::Focus(id) => {
+                        front(id, None);
+                        continue;
+                    }
+                };
+                if let Some(id) = view.window {
+                    let ready = match &event {
+                        InputEvent::MouseMove { .. } | InputEvent::MouseMoveRel { .. } => true,
+                        // Never leave a button down.
+                        InputEvent::MouseButton { action: ButtonAction::Up, .. } => true,
+                        InputEvent::MouseButton { .. } | InputEvent::Scroll { .. } => front(id, enigo.location().ok()),
+                        InputEvent::Text { .. } | InputEvent::Key { .. } => front(id, None),
+                    };
+                    if !ready {
+                        tracing::warn!("input ignored: the chosen window can't be brought to the front");
+                        continue;
+                    }
+                }
+                if let Err(e) = apply(&mut enigo, event, view) {
                     tracing::warn!("input event failed: {e}");
                 }
             }
@@ -48,12 +81,19 @@ pub fn spawn() -> InputTx {
     tx
 }
 
-fn apply(enigo: &mut Enigo, cmd: InputCmd) -> enigo::InputResult<()> {
-    let m = cmd.monitor;
-    match cmd.event {
+fn apply(enigo: &mut Enigo, event: InputEvent, view: View) -> enigo::InputResult<()> {
+    let m = view.area;
+    match event {
         InputEvent::MouseMove { x, y } => {
             let px = m.x + (x.clamp(0.0, 1.0) * (m.w.saturating_sub(1)) as f32).round() as i32;
             let py = m.y + (y.clamp(0.0, 1.0) * (m.h.saturating_sub(1)) as f32).round() as i32;
+            enigo.move_mouse(px, py, Coordinate::Abs)
+        }
+        // The picture ends at the window's edge, so the cursor must stop there.
+        InputEvent::MouseMoveRel { dx, dy } if view.window.is_some() => {
+            let (x, y) = enigo.location()?;
+            let px = (x + dx).clamp(m.x, m.x + m.w.max(1) as i32 - 1);
+            let py = (y + dy).clamp(m.y, m.y + m.h.max(1) as i32 - 1);
             enigo.move_mouse(px, py, Coordinate::Abs)
         }
         InputEvent::MouseMoveRel { dx, dy } => enigo.move_mouse(dx, dy, Coordinate::Rel),

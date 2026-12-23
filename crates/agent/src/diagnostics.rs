@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use crate::controller::{Controller, ServerStatus};
 use crate::firewall::{self, FwState};
+use crate::installer::{self, RwState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -18,6 +19,7 @@ pub enum Fix {
     OpenFirewall { port: u16 },
     UseFreePort,
     RestartServer,
+    InstallRw,
     #[allow(dead_code)] // used on macOS
     OpenSettings { label: &'static str, url: &'static str },
     OpenLink { label: &'static str, url: &'static str },
@@ -29,6 +31,7 @@ impl Fix {
             Fix::OpenFirewall { .. } => "Allow in firewall",
             Fix::UseFreePort => "Use a free port",
             Fix::RestartServer => "Restart",
+            Fix::InstallRw => "Install",
             Fix::OpenSettings { label, .. } | Fix::OpenLink { label, .. } => label,
         }
     }
@@ -66,7 +69,18 @@ pub fn run(ctl: &Controller) -> Vec<Check> {
     });
     checks.push(screen_check());
     checks.push(input_check());
+    checks.extend(rw_check());
     checks
+}
+
+fn rw_check() -> Option<Check> {
+    const T: &str = "Messages from the terminal";
+    Some(match installer::rw_state() {
+        RwState::Ready => Check::new(T, Level::Ok, "The rw command is ready for scripts and AI agents."),
+        RwState::NewTerminals => Check::new(T, Level::Ok, "The rw command works in new terminals; log out and in if it doesn't."),
+        RwState::Missing => Check::new(T, Level::Info, "The rw command is not installed yet.").with_fix(Fix::InstallRw),
+        RwState::NotShipped => return None,
+    })
 }
 
 fn server_check(status: &ServerStatus) -> Check {
@@ -220,6 +234,10 @@ pub fn apply(fix: &Fix, ctl: &Controller) -> Result<String, String> {
         Fix::RestartServer => {
             ctl.start();
             Ok("Restarted.".into())
+        }
+        Fix::InstallRw => {
+            installer::install_rw(true)?;
+            Ok("Installed. Open a new terminal and try: rw notify \"Hello\"".into())
         }
         Fix::OpenSettings { url, .. } => {
             std::process::Command::new("open").arg(url).spawn().map_err(|e| e.to_string())?;

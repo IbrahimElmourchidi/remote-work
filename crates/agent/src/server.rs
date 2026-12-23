@@ -15,8 +15,9 @@ use futures_util::{SinkExt, StreamExt};
 use protocol::{BinKind, ButtonAction, ClientMsg, InputEvent, MouseButton, ServerMsg, SessionMode};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::capture::{self, Shared};
-use crate::input::InputCmd;
+use crate::app_window::Windows;
+use crate::capture::{self, Shared, Source};
+use crate::input::{InputCmd, View};
 use crate::recorder::{self, MicRecorder};
 use crate::desktop_audio::DesktopAudio;
 use crate::virtual_mic::VirtualMic;
@@ -173,9 +174,14 @@ async fn notify_session(
     let mut internet_host = state.internet_host.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut last_heard = Instant::now();
+    let mut ticks = 0u64;
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                ticks += 1;
+                if ticks % 300 == 0 {
+                    state.save_usage(); // every 10 minutes
+                }
                 if last_heard.elapsed() > DEAD_AFTER_BACKGROUND || !state.config.lock().unwrap().is_paired(token_sha256) {
                     break;
                 }
@@ -294,9 +300,14 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
 
     {
         let shared = shared.clone();
+        let closed_tx = ctl_tx.clone();
         std::thread::Builder::new()
             .name("capture".into())
-            .spawn(move || capture::run(shared, credit_rx, frame_tx))?;
+            .spawn(move || {
+                capture::run(shared, credit_rx, frame_tx, || {
+                    let _ = closed_tx.blocking_send(text(&ServerMsg::WindowClosed));
+                })
+            })?;
     }
 
     let writer = tokio::spawn(async move {
@@ -316,6 +327,10 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
 
     // ---- 3. Handle client messages ----
     let input = state.input.lock().unwrap().clone();
+    let show = |source| {
+        *shared.source.lock().unwrap() = source;
+        shared.force_frame.store(true, Ordering::Relaxed);
+    };
     let mut held = HeldButtons::default();
     let mut mic = MicSession::default();
     let mut internet_host = state.internet_host.subscribe();
@@ -380,16 +395,26 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                 }
                 ClientMsg::Input { event } => {
                     held.track(&event);
-                    let monitor = *shared.view.lock().unwrap();
-                    let _ = input.send(InputCmd { event, monitor });
+                    let view = *shared.view.lock().unwrap();
+                    let _ = input.send(InputCmd::Event { event, view });
                 }
                 ClientMsg::SelectMonitor { index } if index < rects.len() => {
-                    shared.active_monitor.store(index, Ordering::Relaxed);
-                    shared.force_frame.store(true, Ordering::Relaxed);
+                    show(Source::Monitor(index));
                 }
-                ClientMsg::ShowAllMonitors => {
-                    shared.active_monitor.store(capture::ALL_MONITORS, Ordering::Relaxed);
-                    shared.force_frame.store(true, Ordering::Relaxed);
+                ClientMsg::ShowAllMonitors => show(Source::AllMonitors),
+                ClientMsg::ListWindows => {
+                    let ctl_tx = ctl_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let windows = Windows::connect().and_then(|w| w.list()).unwrap_or_else(|e| {
+                            tracing::warn!("cannot list windows: {e}");
+                            Vec::new()
+                        });
+                        let _ = ctl_tx.blocking_send(text(&ServerMsg::Windows { windows }));
+                    });
+                }
+                ClientMsg::SelectWindow { id } => {
+                    let _ = input.send(InputCmd::Focus(id));
+                    show(Source::Window(id));
                 }
                 ClientMsg::AudioStart { sample_rate, channels } => {
                     mic.start(&state, session_id, &client_name, sample_rate, channels);
@@ -410,13 +435,15 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                 }
                 ClientMsg::DesktopAudioStop => desktop_audio = None,
                 ClientMsg::SetStreaming { video } => {
+                    // The phone still has the last picture, so only what changed
+                    // since then is sent when it resumes.
                     shared.paused.store(!video, Ordering::Relaxed);
-                    shared.force_frame.store(true, Ordering::Relaxed);
                     tracing::info!(%peer, "video {}", if video { "resumed" } else { "paused" });
                 }
-                ClientMsg::SetQuality { max_width, quality, max_fps, patches } => {
+                ClientMsg::SetQuality { max_width, quality, max_fps, patches, webp, max_bytes_per_sec } => {
                     *shared.settings.lock().unwrap() =
-                        capture::StreamSettings { max_width, quality, max_fps, patches };
+                        capture::StreamSettings { max_width, quality, max_fps, patches, webp, max_bytes_per_sec };
+                    shared.ready.store(true, Ordering::Relaxed);
                     shared.force_frame.store(true, Ordering::Relaxed);
                 }
                 ClientMsg::Ping { ts } => {
@@ -432,7 +459,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
     // A connection lost in the middle of a drag must not leave the button down.
     for button in held.0 {
         let event = InputEvent::MouseButton { button, action: ButtonAction::Up };
-        let _ = input.send(InputCmd { event, monitor: Default::default() });
+        let _ = input.send(InputCmd::Event { event, view: View::default() });
     }
     mic.stop(&state, session_id);
     drop(desktop_audio);

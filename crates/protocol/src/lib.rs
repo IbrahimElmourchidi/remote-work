@@ -5,9 +5,10 @@
 //!   internally tagged by the `"t"` field so the Flutter side can switch on it.
 //! * Binary frames carry media. The first byte is a `BinKind` tag:
 //!   - `BinKind::Video` (server → client):
-//!     `[0x01][u32 LE frame_id][f32 LE cursor_x][f32 LE cursor_y][JPEG bytes…]`
-//!     Cursor coordinates are normalized to the active monitor (0..1, may be
-//!     outside that range when the cursor is on another monitor).
+//!     `[0x01][u32 LE frame_id][f32 LE cursor_x][f32 LE cursor_y][image bytes…]`
+//!     The image is JPEG, or WebP when asked for (`SetQuality::webp`).
+//!     Cursor coordinates are normalized to the picture (0..1, may be outside
+//!     that range when the cursor is elsewhere on the desktop).
 //!   - `BinKind::Audio` (client → server): `[0x02][PCM s16le samples…]`,
 //!     in the format announced by the preceding `ClientMsg::AudioStart`.
 //!   - `BinKind::DesktopAudio` (server → client): `[0x03][PCM s16le interleaved…]`,
@@ -15,12 +16,16 @@
 //!   - `BinKind::Patch` (server → client): only what changed since the last
 //!     picture, for clients that asked for it (`SetQuality::patches`):
 //!     `[0x04][u32 LE frame_id][f32 LE cursor_x][f32 LE cursor_y][u16 LE width][u16 LE height][u16 LE count]`
-//!     then `count` × `[u16 LE x][u16 LE y][u32 LE length][JPEG bytes…]`.
+//!     then `count` × `[u16 LE x][u16 LE y][u32 LE length][image bytes…]`.
 //!     `width` × `height` is the size of the whole picture; no parts at all
 //!     means only the cursor moved. Acked with `FrameAck` like a full picture.
 //!
-//! All pointer coordinates are normalized (0..1) relative to the active
-//! monitor, so the client never needs to know the desktop resolution.
+//! All pointer coordinates are normalized (0..1) relative to the picture the
+//! phone shows (a monitor, all of them, or one window), so the client never
+//! needs to know the desktop resolution.
+//!
+//! Video starts with the first `SetQuality`. Choosing what to show before it
+//! saves sending a picture of the whole screen first.
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +73,11 @@ pub enum ClientMsg {
     SelectMonitor { index: usize },
     /// Show every monitor side by side in one picture.
     ShowAllMonitors,
+    /// Ask which windows are open; answered with `ServerMsg::Windows`.
+    ListWindows,
+    /// Show one window only. It is brought to the front, and again whenever the
+    /// phone clicks or types, so input can't land in another program.
+    SelectWindow { id: u32 },
     /// The phone starts streaming its microphone (binary `BinKind::Audio`).
     AudioStart { sample_rate: u32, channels: u16 },
     AudioStop,
@@ -81,6 +91,13 @@ pub enum ClientMsg {
         /// The client understands `BinKind::Patch`.
         #[serde(default)]
         patches: bool,
+        /// Send pictures as WebP: about half the data of JPEG, but slower to make.
+        #[serde(default)]
+        webp: bool,
+        /// Most data the pictures may use on average, with short bursts above
+        /// it. Reached by sending fewer pictures. 0 = no limit.
+        #[serde(default)]
+        max_bytes_per_sec: u32,
     },
     /// Pause / resume the video (e.g. app in background, to save data).
     SetStreaming { video: bool },
@@ -96,6 +113,10 @@ pub enum ServerMsg {
     AuthOk { device: DeviceInfo },
     AuthError { reason: String },
     Monitors { monitors: Vec<MonitorInfo>, active: usize },
+    /// Open windows, most recently used first.
+    Windows { windows: Vec<WindowInfo> },
+    /// The window being shown was closed; the main screen is shown instead.
+    WindowClosed,
     Pong { ts: u64 },
     /// A message for the phone's notification shade (notify sessions only).
     Notification(Notification),
@@ -186,6 +207,18 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Valid until the window is closed.
+    pub id: u32,
+    /// Program name, e.g. "Google-chrome".
+    pub app: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub minimized: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
@@ -267,6 +300,11 @@ mod tests {
         );
         let back: ClientMsg = serde_json::from_str(r#"{"t":"pair","pin":"123456","client_name":"phone"}"#).unwrap();
         assert!(matches!(back, ClientMsg::Pair { key: None, .. }));
+        // Phones with an older app don't send the newer fields.
+        let old: ClientMsg = serde_json::from_str(r#"{"t":"set_quality","max_width":1,"quality":2,"max_fps":3}"#).unwrap();
+        assert!(matches!(old, ClientMsg::SetQuality { patches: false, webp: false, max_bytes_per_sec: 0, .. }));
+        let pick: ClientMsg = serde_json::from_str(r#"{"t":"select_window","id":7}"#).unwrap();
+        assert!(matches!(pick, ClientMsg::SelectWindow { id: 7 }));
         let t = ServerMsg::Traffic(TrafficInfo { sent: 5, received: 1, sent_per_sec: 2, received_per_sec: 0, seconds: 3 });
         assert_eq!(
             serde_json::to_string(&t).unwrap(),

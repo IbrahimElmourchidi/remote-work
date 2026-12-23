@@ -7,6 +7,9 @@
 //! * Cloudflare quick tunnels (`cloudflared tunnel --url …`): no account, but
 //!   the address is new every time the program starts.
 //!
+//! A program that is missing, or too old for the service, is downloaded first
+//! (see `installer`).
+//!
 //! The tunnel never points at the LAN port: it gets its own loopback listener
 //! that serves only `/ws` (see `server::internet_router`), because everything
 //! arriving through it looks like it comes from this computer.
@@ -14,6 +17,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,6 +53,8 @@ pub const USAGE_URL: &str = "https://dashboard.ngrok.com/usage";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelStatus {
     Off,
+    /// Downloading the service's program.
+    Installing { percent: u8 },
     Starting,
     Online { host: String },
     /// Lost the connection to the service; retrying on its own.
@@ -59,7 +65,8 @@ pub enum TunnelStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
-    NotInstalled(Provider),
+    /// The program is missing and could not be installed.
+    NotInstalled(Provider, String),
     NeedsToken,
     BadToken,
     AddressInUse,
@@ -69,7 +76,7 @@ pub enum Problem {
 impl Problem {
     pub fn message(&self) -> String {
         match self {
-            Problem::NotInstalled(p) => format!("{} is not installed on this computer.", p.name()),
+            Problem::NotInstalled(p, why) => format!("Could not install {}. {why}", p.name()),
             Problem::NeedsToken => "Paste your ngrok authtoken below (a free account is enough).".into(),
             Problem::BadToken => "ngrok did not accept this authtoken. Copy it again from your ngrok dashboard.".into(),
             Problem::AddressInUse => "Your ngrok address is already in use by another ngrok program, on this \
@@ -85,6 +92,8 @@ pub struct Tunnel {
     /// Closing this channel tells the thread to stop.
     stop: Option<mpsc::Sender<()>>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Using the internet, which can take a while to notice that it should stop.
+    busy: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -103,11 +112,13 @@ impl Tunnel {
         let (stop, stopped) = mpsc::channel();
         let child = Arc::new(Mutex::new(None));
         let slot = child.clone();
+        let busy = Arc::new(AtomicBool::new(false));
+        let flag = busy.clone();
         let thread = std::thread::Builder::new()
             .name("tunnel".into())
-            .spawn(move || supervise(opts, slot, stopped, on_status))
+            .spawn(move || supervise(opts, slot, flag, stopped, on_status))
             .expect("spawn tunnel thread");
-        Self { stop: Some(stop), child, thread: Some(thread) }
+        Self { stop: Some(stop), child, busy, thread: Some(thread) }
     }
 }
 
@@ -117,7 +128,9 @@ impl Drop for Tunnel {
         if let Some(c) = self.child.lock().unwrap().as_mut() {
             let _ = c.kill();
         }
-        if let Some(t) = self.thread.take() {
+        if let Some(t) = self.thread.take()
+            && !self.busy.load(Ordering::SeqCst)
+        {
             let _ = t.join();
         }
     }
@@ -127,19 +140,45 @@ impl Drop for Tunnel {
 fn supervise(
     opts: Options,
     slot: Arc<Mutex<Option<Child>>>,
+    busy: Arc<AtomicBool>,
     stopped: mpsc::Receiver<()>,
     on_status: impl Fn(TunnelStatus),
 ) {
     let is_stopped = || !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty));
     let mut delay = Duration::from_secs(2);
+    let mut outdated = false;
+    let mut updated = false;
     loop {
-        let Some(exe) = find_program(opts.provider.name()) else {
-            on_status(TunnelStatus::Failed(Problem::NotInstalled(opts.provider)));
-            return;
+        let found = find_program(opts.provider.name()).filter(|_| !outdated);
+        let exe = match found {
+            Some(exe) => exe,
+            None => {
+                busy.store(true, Ordering::SeqCst);
+                let result = crate::installer::install(opts.provider, |percent| {
+                    let go_on = !is_stopped();
+                    if go_on {
+                        on_status(TunnelStatus::Installing { percent });
+                    }
+                    go_on
+                });
+                if is_stopped() {
+                    return; // nobody waits for this thread any more
+                }
+                busy.store(false, Ordering::SeqCst);
+                updated |= outdated;
+                outdated = false;
+                match result {
+                    Ok(exe) => exe,
+                    Err(e) => {
+                        on_status(TunnelStatus::Failed(Problem::NotInstalled(opts.provider, e)));
+                        return;
+                    }
+                }
+            }
         };
         on_status(TunnelStatus::Starting);
         let started = Instant::now();
-        let last_error = match command(&exe, &opts).spawn() {
+        let last_error = match spawn_tied(&mut command(&exe, &opts)) {
             Ok(mut c) => {
                 let log: Box<dyn std::io::Read> = match opts.provider {
                     Provider::Ngrok => Box::new(c.stdout.take().expect("piped stdout")),
@@ -153,7 +192,18 @@ fn supervise(
                     }
                     *s = Some(c);
                 }
-                let error = follow_log(BufReader::new(log), opts.provider, &on_status);
+                let error = follow_log(BufReader::new(log), opts.provider, &on_status, &|host| {
+                    busy.store(true, Ordering::SeqCst);
+                    let ended = || match slot.lock().unwrap().as_mut() {
+                        Some(c) => !matches!(c.try_wait(), Ok(None)),
+                        None => true,
+                    };
+                    let answers = wait_until_reachable(host, &on_status, || is_stopped() || ended());
+                    if !is_stopped() {
+                        busy.store(false, Ordering::SeqCst);
+                    }
+                    answers
+                });
                 if let Some(mut c) = slot.lock().unwrap().take() {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -167,6 +217,10 @@ fn supervise(
         }
         let reason = last_error.unwrap_or_else(|| format!("{} stopped unexpectedly.", opts.provider.name()));
         tracing::warn!("{}: {reason}", opts.provider.name());
+        if reason.contains("ERR_NGROK_121") && !updated {
+            outdated = true; // get our own, current copy
+            continue;
+        }
         if let Some(problem) = classify(&reason) {
             on_status(TunnelStatus::Failed(problem));
             return;
@@ -204,18 +258,94 @@ fn command(exe: &std::path::Path, opts: &Options) -> Command {
             cmd.stderr(Stdio::piped());
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::installer::hide_console(&mut cmd);
     cmd
 }
 
+/// Starts a program that ends together with this one, even when this one is killed
+/// or crashes. A tunnel left behind would keep the internet address busy.
+/// (macOS has nothing like it; and Linux ignores it for ngrok's snap package.)
+fn spawn_tied(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        // The signal comes when the thread that calls this ends; ours waits for the program.
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    #[cfg(windows)]
+    if let Err(e) = tie(&child) {
+        tracing::warn!("the tunnel program will not notice a crash: {e}");
+    }
+    Ok(child)
+}
+
+/// Puts the program in a job that Windows ends when our last handle to it closes.
+#[cfg(windows)]
+fn tie(child: &Child) -> windows::core::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::*;
+    // Kept open until we end; as a number, because handles are not `Sync`.
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    unsafe {
+        let job = match JOB.get() {
+            Some(j) => HANDLE(*j as *mut _),
+            None => {
+                let job = CreateJobObjectW(None, None)?;
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let size = size_of_val(&info) as u32;
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size)?;
+                HANDLE(*JOB.get_or_init(|| job.0 as usize) as *mut _)
+            }
+        };
+        AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))
+    }
+}
+
+/// Cloudflare gives out a new address each time and needs a while to publish it;
+/// until then phones can't find it. Saying "online" before that would be a lie
+/// that is only noticed away from home.
+fn wait_until_reachable(host: &str, on_status: &impl Fn(TunnelStatus), give_up: impl Fn() -> bool) -> bool {
+    let web = crate::installer::web_client(Duration::from_secs(10));
+    let started = Instant::now();
+    while !give_up() && started.elapsed() < Duration::from_secs(300) {
+        // Our server answers "not a WebSocket request" (4xx); 5xx comes from Cloudflare.
+        let answer = web.get(format!("https://{host}/ws")).config().http_status_as_error(false).build().call();
+        if give_up() {
+            return false; // the status is not ours to change any more
+        }
+        if answer.is_ok_and(|r| r.status().as_u16() < 500) {
+            return true;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let reason = "Cloudflare has not published the address yet. This can take a few minutes.";
+            on_status(TunnelStatus::Reconnecting { reason: reason.into() });
+        }
+        for _ in 0..25 {
+            if give_up() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    false
+}
+
 /// Reads the log until the program exits; returns the last error it reported.
-fn follow_log(log: impl BufRead, provider: Provider, on_status: &impl Fn(TunnelStatus)) -> Option<String> {
+/// `reachable` is asked once about a new Cloudflare address.
+fn follow_log(
+    log: impl BufRead,
+    provider: Provider,
+    on_status: &impl Fn(TunnelStatus),
+    reachable: &impl Fn(&str) -> bool,
+) -> Option<String> {
     let mut last_error = None;
+    let mut checked = false;
     let mut host: Option<String> = None;
     for line in log.lines().map_while(Result::ok) {
         let event = match provider {
@@ -234,6 +364,13 @@ fn follow_log(log: impl BufRead, provider: Provider, on_status: &impl Fn(TunnelS
             // Back after a network change: same address as before.
             Some(Event::Connected) => {
                 if let Some(h) = &host {
+                    if provider == Provider::Cloudflare && !checked {
+                        if !reachable(h) {
+                            return Some("Cloudflare did not publish the address.".into());
+                        }
+                        checked = true;
+                        tracing::info!("reachable from the internet at https://{h}");
+                    }
                     last_error = None;
                     on_status(TunnelStatus::Online { host: h.clone() });
                 }
@@ -317,12 +454,14 @@ fn first_line(s: &str) -> String {
     l.strip_prefix("authentication failed: ").unwrap_or(l).chars().take(240).collect()
 }
 
-/// Looks in PATH, then in the usual install places: apps started from the
-/// desktop (especially on macOS) don't get the shell's PATH.
+/// Looks for our own copy, then in PATH, then in the usual install places: apps
+/// started from the desktop (especially on macOS) don't get the shell's PATH.
 fn find_program(name: &str) -> Option<PathBuf> {
-    let name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    let mut dirs: Vec<PathBuf> =
-        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let name = crate::installer::exe_name(name);
+    let mut dirs: Vec<PathBuf> = crate::installer::bin_dir().into_iter().collect();
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
     if cfg!(windows) {
         if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             dirs.push(local.join("Microsoft/WindowsApps"));
@@ -387,7 +526,7 @@ mod tests {
         let back = r#"{"lvl":"info","msg":"client session established","obj":"tunnels.session"}"#;
         let seen = std::cell::RefCell::new(Vec::new());
         let log = [back, STARTED, lost, back].join("\n");
-        let last = follow_log(log.as_bytes(), Provider::Ngrok, &|s| seen.borrow_mut().push(s));
+        let last = follow_log(log.as_bytes(), Provider::Ngrok, &|s| seen.borrow_mut().push(s), &|_| panic!("only for Cloudflare"));
         let online = TunnelStatus::Online { host: "my-name.ngrok-free.app".into() };
         assert_eq!(last, None);
         assert_eq!(
@@ -407,7 +546,17 @@ mod tests {
 2026-12-22T10:05:00Z ERR Serve tunnel error error=\"timeout: no recent network activity\" connIndex=0
 2026-12-22T10:05:03Z INF Registered tunnel connection connIndex=0 location=cai01 protocol=quic";
         let seen = std::cell::RefCell::new(Vec::new());
-        let last = follow_log(log.as_bytes(), Provider::Cloudflare, &|s| seen.borrow_mut().push(s));
+        let asked = std::cell::Cell::new(0);
+        let reachable = |h: &str| {
+            assert_eq!(h, "some-random-words.trycloudflare.com");
+            asked.set(asked.get() + 1);
+            true
+        };
+        let last = follow_log(log.as_bytes(), Provider::Cloudflare, &|s| seen.borrow_mut().push(s), &reachable);
+        assert_eq!(asked.get(), 1);
+        // Not published: never shown as online.
+        let last_unpublished = follow_log(log.as_bytes(), Provider::Cloudflare, &|s| panic!("{s:?}"), &|_| false);
+        assert!(last_unpublished.is_some_and(|e| e.contains("did not publish")));
         let seen = seen.into_inner();
         let online = TunnelStatus::Online { host: "some-random-words.trycloudflare.com".into() };
         assert_eq!(last, None);

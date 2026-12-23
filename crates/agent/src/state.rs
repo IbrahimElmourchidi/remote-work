@@ -129,7 +129,7 @@ impl AppState {
             last_lan_contact: Mutex::new(None),
             mics: Mutex::new(Vec::new()),
             last_recording: Mutex::new(None),
-            notifications: Mutex::new(VecDeque::new()),
+            notifications: Mutex::new(load_notifications()),
             notify_tx: broadcast::channel(64).0,
         })
     }
@@ -263,8 +263,13 @@ impl AppState {
         let now = crate::config::now_secs();
         let mut log = self.usage.lock().unwrap();
         let mut any = false;
-        for s in sessions.filter(|s| !s.listener) {
-            log.record(s.usage(), now);
+        for s in sessions {
+            if s.listener {
+                let (sent, received) = s.traffic.take_new();
+                log.add(sent, received, s.internet, now);
+            } else {
+                log.record(s.usage(), now);
+            }
             any = true;
         }
         if any && let Err(e) = log.save() {
@@ -291,6 +296,9 @@ impl AppState {
         list.push_back(n.clone());
         while list.len() > MAX_STORED_NOTIFICATIONS {
             list.pop_front();
+        }
+        if let Err(e) = save_notifications(&list) {
+            tracing::warn!("could not save the message: {e}");
         }
         drop(list);
         let listeners = self.notify_tx.send(n.clone()).unwrap_or(0);
@@ -322,6 +330,30 @@ impl AppState {
     pub fn last_lan_contact(&self) -> Option<LanContact> {
         *self.last_lan_contact.lock().unwrap()
     }
+}
+
+/// Kept on disk: a phone that was away must also get the messages sent before
+/// this program was restarted.
+fn notifications_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(Config::path().ok()?.with_file_name("messages.json"))
+}
+
+fn load_notifications() -> VecDeque<Notification> {
+    notifications_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_notifications(list: &VecDeque<Notification>) -> anyhow::Result<()> {
+    let Some(path) = notifications_path() else { return Ok(()) };
+    let tmp = path.with_extension("json.tmp");
+    crate::config::write_private(&tmp, &serde_json::to_vec(list)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 /// Removes the session from the list when the connection ends.

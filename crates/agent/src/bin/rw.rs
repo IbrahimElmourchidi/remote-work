@@ -4,6 +4,7 @@
 //!   rw notify "Task 1 done" "Login page fixed"  title + body
 //!   rw notify "Build" "Passed" --tag build      same tag replaces the previous one
 //!   echo "long text" | rw notify "Report" -     body from stdin
+//!   rw run -- cargo test                        run a command, then say how it went
 //!   rw status                                   is the agent running?
 //!   rw usage                                    data used by phones, live and this month
 //!
@@ -13,13 +14,14 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use protocol::human_bytes as human;
 
 const USAGE: &str = "\
 Usage:
   rw notify <title> [body|-] [--tag <tag>]   send a message to your phone
+  rw run [--name <name>] [--] <command…>     run a command and send a message when it ends
   rw status                                  check the agent is running
   rw usage                                   data used by each session and this month
 
@@ -30,6 +32,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("notify") | Some("n") => notify(&args[1..]),
+        Some("run") => return run(&args[1..]),
         Some("status") => status(),
         Some("usage") => usage(),
         Some("-h") | Some("--help") | Some("help") | None => {
@@ -50,6 +53,75 @@ fn main() -> ExitCode {
     }
 }
 
+/// Runs a command with the terminal it was started in, then tells the phone how
+/// it ended. Exits like the command did, so it can be used inside scripts.
+fn run(args: &[String]) -> ExitCode {
+    let (name, command) = match run_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("rw: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    // Ctrl+C is for the command; we stay to report how it ended.
+    #[cfg(unix)]
+    unsafe {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // A handler, not SIG_IGN: the command would inherit that.
+        libc::signal(libc::SIGINT, ignore as *const () as libc::sighandler_t);
+    }
+    let started = Instant::now();
+    let status = std::process::Command::new(&command[0]).args(&command[1..]).status();
+    let took = duration(started.elapsed().as_secs());
+    let (title, code) = match &status {
+        Ok(s) if s.success() => (format!("✅ {name}"), 0),
+        Ok(s) => (format!("❌ {name}"), s.code().unwrap_or(130)),
+        Err(e) => {
+            eprintln!("rw: could not run {}: {e}", command[0]);
+            return ExitCode::from(127);
+        }
+    };
+    let body = match code {
+        0 => format!("Finished in {took}"),
+        _ => format!("Failed after {took} ({})", status.unwrap()),
+    };
+    match send(&title, &body, None) {
+        Ok(_) => {}
+        Err(e) => eprintln!("rw: no message sent: {e}"),
+    }
+    ExitCode::from((code & 0xff) as u8)
+}
+
+/// Splits `[--name <name>] [--] <command…>`.
+fn run_args(args: &[String]) -> Result<(String, &[String]), String> {
+    let mut rest = args;
+    let mut name = None;
+    if let [flag, value, more @ ..] = rest
+        && flag == "--name"
+    {
+        name = Some(value.clone());
+        rest = more;
+    }
+    if let [dashes, more @ ..] = rest
+        && dashes == "--"
+    {
+        rest = more;
+    }
+    if rest.is_empty() {
+        return Err("a command is required".into());
+    }
+    let name = name.unwrap_or_else(|| rest.join(" ").chars().take(80).collect());
+    Ok((name, rest))
+}
+
+fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
 fn notify(args: &[String]) -> Result<String, String> {
     let mut positional = Vec::new();
     let mut tag = None;
@@ -66,7 +138,11 @@ fn notify(args: &[String]) -> Result<String, String> {
         body.clear();
         std::io::stdin().read_to_string(&mut body).map_err(|e| e.to_string())?;
     }
-    let payload = serde_json::json!({ "title": title, "body": body.trim(), "tag": tag });
+    send(title, body.trim(), tag)
+}
+
+fn send(title: &str, body: &str, tag: Option<String>) -> Result<String, String> {
+    let payload = serde_json::json!({ "title": title, "body": body, "tag": tag });
     let res = request("POST", "/api/notify", Some(&payload.to_string()))?;
     let v: serde_json::Value = serde_json::from_str(&res).map_err(|_| format!("unexpected reply: {res}"))?;
     let n = v["delivered_to"].as_u64().unwrap_or(0);
@@ -161,4 +237,20 @@ fn request(method: &str, path: &str, body: Option<&str>) -> Result<String, Strin
         return Err(format!("agent answered {status}: {}", rest.trim()));
     }
     Ok(rest.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_keeps_the_command_as_written() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let check = |a: &[&str], name: &str, cmd: &[&str]| {
+            assert_eq!(run_args(&v(a)).unwrap(), (name.to_string(), &v(cmd)[..]));
+        };
+        check(&["npm", "run", "build"], "npm run build", &["npm", "run", "build"]);
+        check(&["--name", "Build", "--", "make", "--name", "x"], "Build", &["make", "--name", "x"]);
+        assert!(run_args(&v(&["--"])).is_err());
+    }
 }

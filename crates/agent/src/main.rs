@@ -1,6 +1,7 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_window;
 mod capture;
 mod config;
 mod controller;
@@ -9,6 +10,7 @@ mod diagnostics;
 mod discovery;
 mod firewall;
 mod input;
+mod installer;
 mod net;
 mod pcm;
 mod recorder;
@@ -46,6 +48,7 @@ fn main() -> anyhow::Result<()> {
     }
     let state = AppState::new(config, input::spawn());
     virtual_mic::cleanup_stale();
+    std::thread::spawn(installer::install_rw_quietly);
     let ctl = Controller::new(rt, state);
     // Before the tunnel starts: killed without a chance to stop it, its program
     // would live on and keep the internet address busy.
@@ -128,9 +131,19 @@ fn shutdown_signal(_: &Controller) -> impl Future<Output = ()> + Send + 'static 
 
 /// Gives the tunnel a few seconds, so the printed QR code includes the internet address.
 async fn wait_for_tunnel(ctl: &Controller) {
-    for _ in 0..100 {
-        if ctl.remote_status() != TunnelStatus::Starting {
-            return;
+    let mut waited = 0;
+    let mut shown = None;
+    loop {
+        match ctl.remote_status() {
+            TunnelStatus::Starting if waited < 100 => waited += 1,
+            // Takes as long as it takes; show that something happens.
+            TunnelStatus::Installing { percent } => {
+                if shown != Some(percent / 25) {
+                    shown = Some(percent / 25);
+                    println!("  Downloading {}… {percent}%", state_provider(ctl).name());
+                }
+            }
+            _ => return,
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -156,7 +169,8 @@ fn print_pairing(ctl: &Controller) {
         TunnelStatus::Off => {}
         TunnelStatus::Online { host } => println!("  Internet: https://{host}"),
         TunnelStatus::Failed(p) => println!("  Internet: not available. {}", p.message()),
-        s => println!("  Internet: {s:?}"),
+        TunnelStatus::Reconnecting { reason } => println!("  Internet: not yet. {reason}"),
+        TunnelStatus::Starting | TunnelStatus::Installing { .. } => println!("  Internet: still connecting…"),
     }
     if let Ok(code) = QrCode::new(uri.as_bytes()) {
         println!("{}", code.render::<Dense1x2>().quiet_zone(true).build());

@@ -242,6 +242,7 @@ impl AgentApp {
                 section_title(ui, "Access from anywhere");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &status {
                     TunnelStatus::Off => pill(ui, DIM, "Off"),
+                    TunnelStatus::Installing { .. } => pill(ui, WARN, "Installing…"),
                     TunnelStatus::Starting => pill(ui, WARN, "Connecting…"),
                     TunnelStatus::Reconnecting { .. } => pill(ui, WARN, "Reconnecting…"),
                     TunnelStatus::Online { .. } => pill(ui, OK, "Online"),
@@ -259,7 +260,12 @@ impl AgentApp {
                 self.toast(format!("Could not save: {e}"), false);
             }
             if !cfg.remote_access {
-                note(ui, "Works on mobile data and any Wi-Fi. No domain name or router setup needed.", DIM);
+                note(
+                    ui,
+                    "Works on mobile data and any Wi-Fi. No domain name or router setup needed; \
+                     whatever is missing is installed for you.",
+                    DIM,
+                );
                 return;
             }
             let mut provider = cfg.tunnel_provider;
@@ -297,8 +303,8 @@ impl AgentApp {
                     note(ui, &p.message(), WARN);
                     ask_token = matches!(p, Problem::NeedsToken | Problem::BadToken);
                     ui.horizontal(|ui| {
-                        if let Problem::NotInstalled(p) = p {
-                            ui.hyperlink_to(format!("Get {}", p.name()), p.download_url());
+                        if let Problem::NotInstalled(p, _) = p {
+                            ui.hyperlink_to(format!("Install {} yourself", p.name()), p.download_url());
                         }
                         if ask_token {
                             ui.hyperlink_to("Get your authtoken", tunnel::TOKEN_URL);
@@ -306,6 +312,11 @@ impl AgentApp {
                             self.ctl.apply_remote_access();
                         }
                     });
+                }
+                TunnelStatus::Installing { percent } => {
+                    note(ui, &format!("Downloading {} from its official site. This happens only once.", provider.name()), DIM);
+                    ui.add(egui::ProgressBar::new(*percent as f32 / 100.0).show_percentage().fill(ACCENT));
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
                 }
                 TunnelStatus::Off | TunnelStatus::Starting => {}
             }
@@ -686,9 +697,10 @@ impl AgentApp {
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("From a terminal or script:").small().color(DIM));
+            ui.label(RichText::new("From a terminal, a script or an AI agent (the second tells you when a command finishes):").small().color(DIM));
             Frame::new().fill(BG).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.label(RichText::new("rw notify \"Task 1 done\" \"Details here\"").monospace().color(TEXT));
+                ui.label(RichText::new("rw run -- npm run build").monospace().color(TEXT));
             });
 
             let recent = self.ctl.state.recent_notifications(5);

@@ -26,6 +26,9 @@ pub fn open_port(port: u16) -> Result<(), String> {
     imp::open_port(port)
 }
 
+#[cfg(target_os = "macos")]
+pub use imp::run_as_admin;
+
 /// A command the user can run by hand if the automatic fix fails.
 pub fn manual_command(port: u16) -> String {
     imp::manual_command(port)
@@ -219,9 +222,14 @@ mod imp {
     }
 
     pub fn open_port(_port: u16) -> Result<(), String> {
+        run_as_admin(&shell_script())
+    }
+
+    /// Runs a shell command after asking for the admin password.
+    pub fn run_as_admin(script: &str) -> Result<(), String> {
         let applescript = format!(
             "do shell script \"{}\" with administrator privileges",
-            shell_script().replace('\\', "\\\\").replace('"', "\\\"")
+            script.replace('\\', "\\\\").replace('"', "\\\"")
         );
         let out = Command::new("osascript")
             .args(["-e", &applescript])

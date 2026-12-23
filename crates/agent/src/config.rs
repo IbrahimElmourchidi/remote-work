@@ -163,8 +163,8 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Writes a file only this user can read (it holds the ngrok token).
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+/// Writes a file only this user can read (the ngrok token, messages).
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     // A leftover file would keep its old permissions.
     let _ = std::fs::remove_file(path);
