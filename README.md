@@ -1,8 +1,11 @@
 # Remote Work
 
-Control your computer from your phone: see the screen, touch to control, type
-(including voice dictation), hear the computer and use the phone as its
-microphone, at home or from anywhere.
+Control your computer from your phone or tablet: see the screen or just one program,
+touch to control, type (including voice dictation), hear the computer and use the
+phone as its microphone, at home or from anywhere.
+
+It is made for giving the computer a long task and leaving: stop the picture, and get a
+message when the task is done. Waiting for messages uses almost no data.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
@@ -49,16 +52,19 @@ Two services can carry the connection. Neither needs a domain name or router set
 
 **ngrok**
 
-1. [Install ngrok](https://ngrok.com/download) and create a free account.
-2. In the Remote Work window, under "Access from anywhere", tick the box and
-   paste your [authtoken](https://dashboard.ngrok.com/get-started/your-authtoken).
+1. In the Remote Work window, under "Access from anywhere", tick the box. The program
+   downloads ngrok by itself; no terminal and no admin password needed.
+2. Create a free ngrok account and paste your
+   [authtoken](https://dashboard.ngrok.com/get-started/your-authtoken). This is needed once.
 3. Connect the phone once at home (or scan the QR code again). It learns the
    address, and from then on tries the local network first and the internet second.
 
 **Cloudflare**
 
-1. [Install cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/).
-2. Under "Access from anywhere", choose Cloudflare and tick the box.
+1. Under "Access from anywhere", choose Cloudflare and tick the box. The program
+   downloads cloudflared by itself.
+2. Wait until it says "Online". Cloudflare can take minutes to publish a new address, and
+   sometimes does not publish it at all; the program checks this before it says so.
 3. Connect the phone once at home. Do this again whenever the program was restarted,
    because the address is new; until then the phone can't find the computer from outside.
 
@@ -67,31 +73,44 @@ Without a window: `NGROK_AUTHTOKEN=… remote-work --headless --remote`, or
 
 When a connection drops, the phone reconnects by itself for about a minute.
 
-**Data limits.** ngrok's free plan stops at 1 GB of data a month (December 2026; see
-[its limits](https://ngrok.com/docs/pricing-limits/free-plan-limits)). Only the parts of
-the screen that change are sent, so the usage depends on what you do. Measured in Balanced
-quality on a 1920×1080 screen, at about 6 pictures per second:
+## Saving data
 
-| On the screen | Data |
-|---|---|
-| Nothing changes | almost nothing |
-| Moving the mouse | under 0.01 GB/hour |
-| Typing | 0.02 GB/hour |
-| A video in a window, a fifth of the screen | 0.9 GB/hour |
-| Scrolling a page without stopping | 3.3 GB/hour |
-| Full-screen video | 3.2 GB/hour |
+ngrok's free plan stops at 1 GB of data a month (December 2026; see
+[its limits](https://ngrok.com/docs/pricing-limits/free-plan-limits)), so over the internet
+the app starts with everything that saves data:
 
-A fast connection shows up to 30 pictures per second, which can use up to five times as
-much. One whole picture is about 61 KB in Fast, 112 KB in Balanced and 183 KB in Sharp.
-Computer sound adds 0.7 GB/hour while something is playing.
+- **Quality "Saver"**: at most 0.1 GB an hour, however much moves on the screen. When
+  there is more to show, it sends fewer pictures. Text stays readable.
+- **No computer sound** until you turn it on: it takes 0.7 GB an hour while something plays.
+- **Pause** (the first button) stops picture and sound; messages still arrive. This also
+  happens by itself after 3 minutes without a touch, and one minute after leaving the
+  app the connection is closed.
+- Only the parts of the screen that change are sent, as WebP. Showing one program
+  instead of the screen leaves out everything that moves elsewhere.
 
-**Security.** Only the phone connection is exposed, never the local tools. New
+Measured on a 1600×900 screen:
+
+| On the screen | Saver | Balanced |
+|---|---|---|
+| Paused, or waiting for messages | almost nothing | almost nothing |
+| Nothing changes | 0.002 GB/hour | 0.002 GB/hour |
+| Moving the mouse | 0.003 GB/hour | 0.004 GB/hour |
+| Typing | 0.007 GB/hour | 0.02 GB/hour |
+| A terminal printing 3 lines a second, scrolling code every 5 s | 0.1 GB/hour (limit) | 0.25 GB/hour |
+| A video in a window, a fifth of the screen | 0.1 GB/hour (limit) | 0.8 GB/hour |
+
+Balanced and Sharp have no limit: a full-screen video can use several GB an hour. On the
+local network the app starts with Balanced and sound.
+
+## Security
+
+Only the phone connection is exposed, never the local tools. New
 phones can't pair over the internet with the PIN, only with the one-time key inside
 the QR code. Traffic is encrypted between the phone and ngrok or Cloudflare, and between
 them and the computer, but the service itself could read it. On the local network it is not
 encrypted.
 
-## Data usage
+### See what was used
 
 The computer counts the real bytes of every connection. See them live in the
 Remote Work window, on the phone (top left: download, upload, estimate per hour),
@@ -103,6 +122,37 @@ rw usage
 
 Finished sessions and monthly totals are kept in `usage.json`, next to the settings.
 TCP/IP and TLS overhead, a few percent, is not included.
+
+## Show one program
+
+The screen button in the app lists the open programs. Choose one to see only its window,
+or go back to the whole screen. Clicks and typing go to that window even when others cover
+it, because it is brought to the front first. A minimized program has no picture until
+you open it on the computer. The phone remembers the choice for each computer.
+
+## Messages from scripts and AI agents
+
+The `rw` command sends a message to the phone. It works in every terminal; if it does
+not, the Remote Work window shows a button that installs it.
+
+```bash
+rw notify "Build done" "All 212 tests passed"   # title, then text
+rw run -- cargo test                            # runs it, then says how it ended and how long it took
+rw run --name "Nightly backup" -- ./backup.sh
+```
+
+Any program or AI agent that can run a command can use it. For example, put this in the
+instructions of your agent (`CLAUDE.md`, `AGENTS.md`, …):
+
+```
+When you finish a task, or need an answer from me, run:
+rw notify "<what happened, in a few words>" "<details in one or two sentences>"
+```
+
+Messages arrive while the app is closed, after the phone restarts, and those sent while
+the phone was offline come later. Only "Force stop" in Android's settings ends this, until
+the app is opened again. Some phone makers also stop apps to save battery: allow Remote
+Work to run in the background if messages come late.
 
 ## Code
 
