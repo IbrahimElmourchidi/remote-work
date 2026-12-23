@@ -38,7 +38,7 @@ void main() {
     await tester.runAsync(() async {
       final c = FrameComposer();
       await c.apply(Frame(1, await square(64, red), 0, 0));
-      await c.apply(Frame.patch(2, [(x: 16, y: 32, jpeg: await square(16, blue))], 64, 64, 0, 0));
+      await c.apply(Frame.patch(2, [(x: 16, y: 32, image: await square(16, blue))], 64, 64, 0, 0));
       final image = c.image!;
       expect((image.width, image.height), (64, 64));
       expect(await pixel(image, 20, 40), 0x0000FFFF);
@@ -52,7 +52,7 @@ void main() {
       // A patch for another size, or a broken one, leaves the picture alone.
       await expectLater(c.apply(const Frame.patch(4, [], 32, 32, 0, 0)), throwsStateError);
       final broken = Uint8List.fromList(utf8.encode('nope'));
-      await expectLater(c.apply(Frame.patch(5, [(x: 0, y: 0, jpeg: broken)], 64, 64, 0, 0)), throwsA(anything));
+      await expectLater(c.apply(Frame.patch(5, [(x: 0, y: 0, image: broken)], 64, 64, 0, 0)), throwsA(anything));
       expect(identical(c.image, image), isTrue);
       c.dispose();
     });
@@ -61,14 +61,14 @@ void main() {
   test('reads the wire format', () {
     final full = AgentConnection.parseFrame(message(1, [0xFF, 0xD8]))!;
     expect((full.id, full.cursorX), (7, 0.5));
-    expect(full.jpeg, [0xFF, 0xD8]);
+    expect(full.image, [0xFF, 0xD8]);
 
     final part = [...u16(64), ...u16(128), ...u16(3), 0, 0, 1, 2, 3];
     final b = message(4, [...u16(1600), ...u16(900), ...u16(1), ...part.sublist(0, 4), 3, 0, 0, 0, 1, 2, 3]);
     final f = AgentConnection.parseFrame(b)!;
-    expect((f.jpeg, f.width, f.height, f.cursorY), (null, 1600, 900, 0.25));
+    expect((f.image, f.width, f.height, f.cursorY), (null, 1600, 900, 0.25));
     expect((f.patches.single.x, f.patches.single.y), (64, 128));
-    expect(f.patches.single.jpeg, [1, 2, 3]);
+    expect(f.patches.single.image, [1, 2, 3]);
 
     expect(AgentConnection.parseFrame(message(4, [...u16(1), ...u16(1), ...u16(0)]))!.patches, isEmpty);
     // Cut short: ignored instead of crashing.

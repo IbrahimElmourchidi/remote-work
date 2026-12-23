@@ -33,14 +33,33 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     discovery.start();
-    Notifier.requestPermission();
     // Tapping a message opens that computer.
     Notifier.onTap = _openFromNotification;
-    final launch = Notifier.launchDeviceId;
-    if (launch != null) {
-      Notifier.launchDeviceId = null;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _openFromNotification(launch));
-    }
+    _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
+    _onLifecycle(WidgetsBinding.instance.lifecycleState);
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  late final AppLifecycleListener _lifecycle;
+
+  /// On Android this code outlives the window: it also runs in the background,
+  /// before a window is opened and after it was swiped away.
+  bool _newWindow = true;
+
+  Future<void> _onLifecycle(AppLifecycleState? state) async {
+    if (state == AppLifecycleState.detached) _newWindow = true;
+    if (state != AppLifecycleState.resumed) return;
+    hub.retryNow();
+    if (!_newWindow) return;
+    _newWindow = false;
+    final id = await Notifier.launchDeviceId();
+    await Notifier.requestPermission();
+    if (id != null) _openFromNotification(id);
   }
 
   void _openFromNotification(String deviceId) {

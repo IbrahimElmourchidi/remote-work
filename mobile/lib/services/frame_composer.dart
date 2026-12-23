@@ -14,9 +14,9 @@ class FrameComposer {
   /// the picture stays as it was, and a whole one should be requested.
   Future<void> apply(Frame f) async {
     final base = _image;
-    final jpeg = f.jpeg;
-    if (jpeg != null) {
-      _replace(await _decode(jpeg));
+    final whole = f.image;
+    if (whole != null) {
+      _replace(await _decode(whole));
       return;
     }
     if (base == null || base.width != f.width || base.height != f.height) {
@@ -27,7 +27,7 @@ class FrameComposer {
     final parts = <ui.Image>[];
     try {
       for (final p in f.patches) {
-        parts.add(await _decode(p.jpeg));
+        parts.add(await _decode(p.image));
       }
       final recorder = ui.PictureRecorder();
       final canvas = ui.Canvas(recorder);
@@ -49,8 +49,8 @@ class FrameComposer {
     }
   }
 
-  static Future<ui.Image> _decode(Uint8List jpeg) async {
-    final codec = await ui.instantiateImageCodec(jpeg);
+  static Future<ui.Image> _decode(Uint8List data) async {
+    final codec = await ui.instantiateImageCodec(data);
     try {
       return (await codec.getNextFrame()).image;
     } finally {

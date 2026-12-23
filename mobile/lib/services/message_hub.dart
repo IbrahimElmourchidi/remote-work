@@ -113,6 +113,13 @@ class MessageHub extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The app was opened: whoever looks at it expects the current state.
+  void retryNow() {
+    for (final link in _links.values) {
+      if (link.state == LinkState.offline) link.retryNow();
+    }
+  }
+
   /// A computer just appeared on the LAN: retry right away instead of waiting.
   void _onDiscovery() {
     for (final link in _links.values) {
@@ -167,6 +174,17 @@ class MessageHub extends ChangeNotifier {
   }
 }
 
+/// How long to wait after failed attempt number [attempt] (from 0).
+///
+/// Without a network, trying costs no data, so the phone is back within a
+/// minute of having one: 3 s, 6 s, 12 s … 60 s. When the tunnel service says the
+/// computer is off, every attempt uses about 10 KB and one of ngrok's 20,000
+/// free requests a month: 15 s, 30 s, 1 min … 10 min.
+Duration retryDelay(int attempt, {required bool computerOff}) {
+  final factor = 1 << math.min(attempt, 10);
+  return Duration(seconds: computerOff ? math.min(600, 15 * factor) : math.min(60, 3 * factor));
+}
+
 class _Link {
   _Link(this.hub, this.device);
 
@@ -186,6 +204,7 @@ class _Link {
   void retryNow() {
     if (_connecting || _stopped) return;
     _retry?.cancel();
+    _attempt = 0;
     _connect();
   }
 
@@ -202,6 +221,7 @@ class _Link {
 
     final nearby = hub.discovery.byId(device.id);
     AgentConnection? conn;
+    var computerOff = false;
     for (final endpoint in device.endpoints(nearby)) {
       try {
         conn = await AgentConnection.listen(
@@ -218,6 +238,8 @@ class _Link {
           _set(LinkState.unpaired);
           return; // needs pairing again; don't hammer the computer
         }
+      } on AgentUnreachableException catch (e) {
+        computerOff |= e.answered;
       } catch (_) {}
     }
     _connecting = false;
@@ -227,7 +249,7 @@ class _Link {
     }
     if (conn == null) {
       _set(LinkState.offline);
-      _scheduleRetry();
+      _scheduleRetry(retryDelay(_attempt++, computerOff: computerOff));
       return;
     }
 
@@ -242,16 +264,13 @@ class _Link {
       _conn = null;
       if (_stopped) return;
       _set(LinkState.offline);
-      _scheduleRetry(soon: true);
+      _scheduleRetry(const Duration(seconds: 2));
     });
   }
 
-  void _scheduleRetry({bool soon = false}) {
+  void _scheduleRetry(Duration delay) {
     _retry?.cancel();
-    // 3 s, 6 s, 12 s … up to 60 s: cheap on data and battery while away.
-    final secs = soon ? 2 : math.min(60, 3 * (1 << math.min(_attempt, 5)));
-    _attempt++;
-    _retry = Timer(Duration(seconds: secs), _connect);
+    _retry = Timer(delay, _connect);
   }
 
   void stop() {

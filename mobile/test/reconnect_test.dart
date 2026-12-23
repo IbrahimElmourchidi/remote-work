@@ -28,6 +28,14 @@ class FakeComputer {
       final messages = <Map<String, dynamic>>[];
       ws.listen((data) {
         final m = jsonDecode(data as String) as Map<String, dynamic>;
+        if (m['t'] == 'list_windows') {
+          ws.add(jsonEncode({
+            't': 'windows',
+            'windows': [
+              {'id': 7, 'app': 'Code', 'title': 'main.dart', 'width': 640, 'height': 360, 'minimized': false},
+            ],
+          }));
+        }
         if (m['t'] != 'auth') return messages.add(m);
         if (forgotten) {
           ws.add(jsonEncode({'t': 'auth_error', 'reason': 'unknown_token'}));
@@ -62,7 +70,7 @@ class FakeComputer {
 void main() {
   LiveTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('a dropped connection comes back with the same screen and sound', (tester) async {
+  Future<void> Function(bool Function() ready, String what) prepare(WidgetTester tester) {
     HttpOverrides.global = null; // the test framework blocks the network
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMessageHandler(
@@ -73,14 +81,16 @@ void main() {
       messenger.setMockMethodCallHandler(MethodChannel(name), (_) async => null);
     }
 
-    Future<void> until(bool Function() ready, String what) async {
+    return (ready, what) async {
       final end = DateTime.now().add(const Duration(seconds: 12));
       while (!ready()) {
         if (DateTime.now().isAfter(end)) fail('timed out waiting for: $what');
         await tester.pump(const Duration(milliseconds: 50));
       }
-    }
+    };
+  }
 
+  Future<(FakeComputer, AgentConnection)> open(WidgetTester tester) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     final pc = FakeComputer(server);
@@ -98,6 +108,52 @@ void main() {
       ),
     ));
     await tester.tap(find.text('Open'));
+    return (pc, first);
+  }
+
+  testWidgets('one program instead of the screen, and pausing', (tester) async {
+    final until = prepare(tester);
+    final (pc, _) = await open(tester);
+    List<Map<String, dynamic>> sent(int session, String t) =>
+        pc.sessions[session].$2.where((m) => m['t'] == t).toList();
+    await until(() => sent(0, 'set_quality').isNotEmpty, 'the video to start');
+    // A picture, so that there is something to look at.
+    await until(() => find.byTooltip('Choose a program or a screen').evaluate().isNotEmpty, 'the toolbar');
+    await tester.tap(find.byTooltip('Choose a program or a screen'));
+    await until(() => find.text('main.dart').evaluate().isNotEmpty, 'the list of windows');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('main.dart'));
+    await until(() => sent(0, 'select_window').isNotEmpty, 'the choice');
+    expect(sent(0, 'select_window').single['id'], 7);
+    await until(() => find.text('main.dart').evaluate().isEmpty, 'the list to close');
+
+    await tester.tap(find.byTooltip('Pause to save data'));
+    await until(() => sent(0, 'set_streaming').isNotEmpty, 'the pause');
+    expect(sent(0, 'set_streaming').single['video'], isFalse);
+    expect(sent(0, 'desktop_audio_stop'), isNotEmpty, reason: 'sound costs data too');
+    final pings = sent(0, 'ping').length;
+    await tester.pump(const Duration(milliseconds: 2500));
+    expect(sent(0, 'ping').length, pings, reason: 'nothing is sent while paused');
+    await tester.tap(find.text('Continue'));
+    await until(() => sent(0, 'set_streaming').length == 2, 'the video to continue');
+    expect(sent(0, 'desktop_audio_start').length, 2);
+
+    // After a reconnect the program is chosen before the video starts.
+    await pc.sessions[0].$1.close();
+    await until(() => pc.sessions.length == 2 && sent(1, 'set_quality').isNotEmpty, 'a new session');
+    final order = [for (final m in pc.sessions[1].$2) m['t']];
+    expect(order.indexOf('select_window'), inInclusiveRange(0, order.indexOf('set_quality')));
+
+    // Closed on the computer.
+    pc.sessions[1].$1.add(jsonEncode({'t': 'window_closed'}));
+    await until(() => find.textContaining('window was closed').evaluate().isNotEmpty, 'the notice');
+    await tester.tap(find.byTooltip('Disconnect'));
+    await until(() => find.byType(RemoteScreen).evaluate().isEmpty, 'the screen to close');
+  });
+
+  testWidgets('a dropped connection comes back with the same screen and sound', (tester) async {
+    final until = prepare(tester);
+    final (pc, first) = await open(tester);
 
     bool got(int session, String t) => pc.sessions[session].$2.any((m) => m['t'] == t);
     await until(() => got(0, 'desktop_audio_start'), 'sound in the first session');

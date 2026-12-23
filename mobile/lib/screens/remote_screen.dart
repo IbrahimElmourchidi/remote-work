@@ -6,27 +6,24 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../models/device.dart';
+import '../models/quality.dart';
 import '../models/traffic.dart';
 import '../services/agent_connection.dart';
 import '../services/desktop_audio_player.dart';
 import '../services/frame_composer.dart';
 import '../services/mic_streamer.dart';
 import '../widgets/keys_sheet.dart';
+import '../widgets/view_sheet.dart';
 
 enum ControlMode { touch, trackpad }
 
-/// Stream quality presets: (name, hint, max width, JPEG quality).
-const qualityPresets = [
-  ('Fast', 'Low data, mobile networks', 1024, 50),
-  ('Balanced', 'Recommended', 1600, 70),
-  ('Sharp', 'Best on Wi-Fi', 2560, 82),
-];
-int selectedQuality = 1; // kept for the whole app session
+void applyQuality(AgentConnection conn) =>
+    conn.setQuality(qualityPresets[QualityChoice.of(internet: conn.viaInternet)]);
 
-void applyQuality(AgentConnection conn) {
-  final p = qualityPresets[selectedQuality];
-  conn.setQuality(maxWidth: p.$3, quality: p.$4, maxFps: 30);
-}
+/// What each computer showed last, by device id: opening it again shows the
+/// same program instead of the whole screen. Kept while the app runs.
+final _lastView = <String, ({int screen, WindowInfo? window})>{};
 
 /// Full-screen remote view.
 ///
@@ -101,20 +98,31 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     WakelockPlus.enable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => _fps = _framesThisSecond);
+      if (mounted && _fps != _framesThisSecond) setState(() => _fps = _framesThisSecond);
       _framesThisSecond = 0;
+      _pauseWhenForgotten();
     });
     _textCtrl.addListener(_onTextChanged);
-    _attach(sound: true); // computer sound on by default, like a local session
+    // Sound is on by default, like sitting at the computer, except where it
+    // would use mobile data: it takes more than the picture.
+    _attach(sound: !conn.viaInternet, view: _lastView[conn.device.id]);
   }
 
   // ---------------------------------------------------------------- connection
 
   /// Starts using [conn].
-  void _attach({required bool sound}) {
+  void _attach({required bool sound, ({int screen, WindowInfo? window})? view}) {
     final c = conn;
     _mic = MicStreamer(c);
     _sound = DesktopAudioPlayer(c);
+    // Before the quality, which starts the video: otherwise a picture of the
+    // main screen would be sent first.
+    if (view?.window case final window?) {
+      c.selectWindow(window);
+    } else if (view != null && view.screen != 0) {
+      c.selectMonitor(view.screen);
+    }
+    c.onWindowClosed = _onWindowClosed;
     applyQuality(c);
     c.desktopAudioError.addListener(_onSoundError);
     if (sound) _sound.start();
@@ -132,9 +140,9 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     Navigator.of(context).popUntil((r) => r == route);
 
     final old = conn;
-    final screen = old.activeMonitor.value;
-    // In the background they are stopped already; what they were is in *WasOn.
-    if (!_inBackground) {
+    final view = (screen: old.activeMonitor.value, window: old.activeWindow.value);
+    // While paused they are stopped already; what they were is in *WasOn.
+    if (!_still) {
       _soundWasOn = _sound.active.value;
       _micWasOn = _mic.active.value;
     }
@@ -171,14 +179,15 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
         ..pop();
       return;
     }
+    // Left the house meanwhile: don't take the sound along onto mobile data.
+    if (next.viaInternet && !old.viaInternet) _soundWasOn = false;
     setState(() {
       conn = next!;
       _reconnecting = false;
     });
-    _attach(sound: _soundWasOn && !_inBackground);
-    if (screen != 0) conn.selectMonitor(screen);
-    if (_inBackground) {
-      conn.setBackground(true);
+    _attach(sound: _soundWasOn && !_still, view: view);
+    if (_still) {
+      conn.setPaused(true);
     } else if (_micWasOn) {
       _mic.start();
     }
@@ -193,34 +202,79 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     Duration(seconds: 15),
   ];
 
-  // ---------------------------------------------------------------- background
+  // ---------------------------------------------------------------- pausing
 
   bool _inBackground = false;
+  bool _paused = false; // by the user, or because nobody was using it
+  bool _forgotten = false; // the second of these
   Completer<void>? _resumed; // completed when the app is visible again
+  Timer? _hangUp;
   bool _soundWasOn = false;
   bool _micWasOn = false;
 
-  /// In the background nothing is shown or heard, so stop video, sound and
-  /// pings to save data; the connection stays open for an instant resume.
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final background = state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
-    if (background && !_inBackground) {
-      _inBackground = true;
-      if (_reconnecting) return; // it waits for the app to come back
-      conn.setBackground(true);
+  /// Nothing is shown or heard, so nothing should be sent either.
+  bool get _still => _inBackground || _paused;
+
+  /// Stops or restarts video, sound and pings. The connection stays open for an
+  /// instant resume.
+  void _setStill({bool? background, bool? paused}) {
+    final before = _still;
+    _inBackground = background ?? _inBackground;
+    _paused = paused ?? _paused;
+    if (_reconnecting || before == _still) return; // or it is applied when connected
+    conn.setPaused(_still);
+    if (_still) {
       _soundWasOn = _sound.active.value;
       _micWasOn = _mic.active.value;
       _sound.stop();
       _mic.stop(); // Android stops background mic access anyway
-    } else if (state == AppLifecycleState.resumed && _inBackground) {
-      _inBackground = false;
-      _resumed?.complete();
-      _resumed = null;
-      if (_reconnecting) return;
-      conn.setBackground(false);
+    } else {
       if (_soundWasOn) _sound.start();
       if (_micWasOn) _mic.start();
+    }
+  }
+
+  void _pause({bool forgotten = false}) {
+    _setStill(paused: true);
+    setState(() => _forgotten = forgotten);
+  }
+
+  void _resume() {
+    _lastTouch = DateTime.now();
+    _setStill(paused: false);
+    setState(() {});
+  }
+
+  DateTime _lastTouch = DateTime.now();
+  static const _forgottenAfter = Duration(minutes: 3);
+
+  /// A screen left open keeps using mobile data for every blinking cursor.
+  void _pauseWhenForgotten() {
+    if (!mounted || _still || _reconnecting || !conn.viaInternet) return;
+    if (_mic.active.value || _sound.active.value) return; // on a call, or listening
+    final last = conn.lastInput.isAfter(_lastTouch) ? conn.lastInput : _lastTouch;
+    if (DateTime.now().difference(last) > _forgottenAfter) _pause(forgotten: true);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      // Swiped away. This code lives on to receive messages, but not here.
+      Navigator.of(context).popUntil((r) => r.isFirst);
+      conn.close();
+      return;
+    }
+    final background = state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
+    if (background && !_inBackground) {
+      _setStill(background: true);
+      // Away for longer: hang up, and connect again when the app is back.
+      _hangUp = Timer(const Duration(minutes: 1), () => conn.close());
+    } else if (state == AppLifecycleState.resumed && _inBackground) {
+      _hangUp?.cancel();
+      _lastTouch = DateTime.now();
+      _setStill(background: false);
+      _resumed?.complete();
+      _resumed = null;
     }
   }
 
@@ -228,6 +282,8 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _fpsTimer?.cancel();
+    _hangUp?.cancel();
+    _lastView[conn.device.id] = (screen: conn.activeMonitor.value, window: conn.activeWindow.value);
     _textCtrl.dispose();
     _textFocus.dispose();
     _composer.dispose();
@@ -414,9 +470,12 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
 
   /// Trackpad-style movement with mild acceleration.
   void _moveRelative(Offset delta) {
+    final window = conn.activeWindow.value;
     final mons = conn.monitors.value;
     final idx = conn.activeMonitor.value;
-    final deskW = idx == AgentConnection.allMonitors
+    final deskW = window != null
+        ? window.width
+        : idx == AgentConnection.allMonitors
         ? mons.fold<int>(0, (sum, m) => sum + m.width)
         : (mons.isNotEmpty && idx >= 0 && idx < mons.length ? mons[idx].width : 1920);
     final pxPerPoint = deskW / math.max(_imageRect.width, 1);
@@ -488,16 +547,26 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     }
   }
 
-  // ---------------------------------------------------------------- screens & mic
+  // ---------------------------------------------------------------- view, sound & mic
 
-  void _pickScreen(int index) {
-    conn.selectMonitor(index);
+  void _notice(String text) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(text)));
+
+  void _onWindowClosed() {
+    if (!mounted) return;
     setState(() => _zoomRect = null);
+    _notice('That window was closed. Showing the main screen.');
   }
 
   void _toggleSound() {
     HapticFeedback.selectionClick();
-    _sound.active.value ? _sound.stop() : _sound.start();
+    if (_sound.active.value) {
+      _sound.stop();
+      return;
+    }
+    _sound.start();
+    if (conn.viaInternet) _notice('Sound uses up to 0.7 GB an hour, on top of the picture.');
   }
 
   void _onSoundError() {
@@ -533,7 +602,16 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (ctx) => _DisplaySheet(conn: conn, onChanged: () => setState(() => _zoomRect = null)),
+      builder: (ctx) => _DisplaySheet(conn: conn),
+    );
+  }
+
+  void _showViews() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => ViewSheet(conn: conn, onChanged: () => setState(() => _zoomRect = null)),
     );
   }
 
@@ -544,7 +622,10 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       backgroundColor: Colors.black,
-      body: Stack(
+      body: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _lastTouch = DateTime.now(),
+        child: Stack(
         children: [
           Positioned.fill(
             child: LayoutBuilder(builder: (context, box) {
@@ -616,7 +697,8 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
                         onMic: _toggleMic,
                         sound: _sound,
                         onSound: _toggleSound,
-                        onScreen: _pickScreen,
+                        onView: _showViews,
+                        onPause: _pause,
                         mode: _mode,
                         keyboardOpen: _keyboardOpen,
                         onKeyboard: _toggleKeyboard,
@@ -638,6 +720,9 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
               ),
             ),
           ),
+
+          if (_paused && !_reconnecting)
+            Positioned.fill(child: _PausedCover(forgotten: _forgotten, onResume: _resume, onLeave: () => Navigator.of(context).pop())),
 
           // Covers everything: there is no connection to control anything with.
           if (_reconnecting)
@@ -661,6 +746,55 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
               ),
             ),
         ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Shown over the last picture while the video is paused.
+class _PausedCover extends StatelessWidget {
+  const _PausedCover({required this.forgotten, required this.onResume, required this.onLeave});
+  final bool forgotten;
+  final VoidCallback onResume, onLeave;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onResume,
+      child: ColoredBox(
+        color: Colors.black54,
+        child: Center(
+          child: Card(
+            margin: const EdgeInsets.all(24),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.pause_circle_outline, size: 40),
+                const SizedBox(height: 8),
+                Text('Paused', style: text.titleMedium),
+                const SizedBox(height: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 320),
+                  child: Text(
+                    '${forgotten ? 'You haven\'t touched it for 3 minutes, so the picture stopped to save data. ' : ''}'
+                    'The computer keeps working, and its messages still arrive as notifications.',
+                    textAlign: TextAlign.center,
+                    style: text.bodyMedium,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  TextButton(onPressed: onLeave, child: const Text('Disconnect')),
+                  const SizedBox(width: 8),
+                  FilledButton(onPressed: onResume, child: const Text('Continue')),
+                ]),
+              ]),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -763,7 +897,8 @@ class _Toolbar extends StatelessWidget {
     required this.onMic,
     required this.sound,
     required this.onSound,
-    required this.onScreen,
+    required this.onView,
+    required this.onPause,
     required this.mode,
     required this.keyboardOpen,
     required this.onKeyboard,
@@ -779,7 +914,7 @@ class _Toolbar extends StatelessWidget {
   final VoidCallback onMic;
   final DesktopAudioPlayer sound;
   final VoidCallback onSound;
-  final ValueChanged<int> onScreen;
+  final VoidCallback onView, onPause;
   final ControlMode mode;
   final bool keyboardOpen;
   final VoidCallback onKeyboard, onMode, onKeys, onDisplay, onHide, onClose;
@@ -800,81 +935,44 @@ class _Toolbar extends StatelessWidget {
       elevation: 6,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          btn(Icons.keyboard_outlined, 'Keyboard', onKeyboard, active: keyboardOpen),
-          btn(
-            mode == ControlMode.touch ? Icons.touch_app_outlined : Icons.mouse_outlined,
-            mode == ControlMode.touch ? 'Touch mode' : 'Trackpad mode',
-            onMode,
-          ),
-          btn(Icons.keyboard_command_key, 'Special keys', onKeys),
-          _ScreensButton(conn: conn, onScreen: onScreen),
-          ValueListenableBuilder(
-            valueListenable: sound.active,
-            builder: (context, on, _) => btn(
-              on ? Icons.volume_up_outlined : Icons.volume_off_outlined,
-              on ? 'Mute computer sound' : 'Play computer sound here',
-              onSound,
-              active: on,
-            ),
-          ),
-          _MicButton(mic: mic, onTap: onMic),
-          btn(Icons.tune, 'Quality', onDisplay),
-          btn(Icons.keyboard_arrow_down, 'Hide', onHide),
-          btn(Icons.close, 'Disconnect', onClose),
-        ]),
-      ),
-    );
-  }
-}
-
-/// Switch between screens, or show them all side by side.
-class _ScreensButton extends StatelessWidget {
-  const _ScreensButton({required this.conn, required this.onScreen});
-  final AgentConnection conn;
-  final ValueChanged<int> onScreen;
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder(
-      valueListenable: conn.monitors,
-      builder: (context, mons, _) {
-        if (mons.length < 2) return const SizedBox.shrink();
-        return ValueListenableBuilder(
-          valueListenable: conn.activeMonitor,
-          builder: (context, active, _) {
-            final all = active == AgentConnection.allMonitors;
-            return PopupMenuButton<int>(
-              tooltip: 'Screens',
-              initialValue: active,
-              onSelected: onScreen,
-              icon: Badge(
-                label: Text(all ? 'All' : '${active + 1}'),
-                child: Icon(all ? Icons.view_column_outlined : Icons.desktop_windows_outlined),
+        // Narrow phones: slide to the buttons that don't fit.
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            // What saves the most data comes first: it must be visible on every phone.
+            btn(Icons.pause, 'Pause to save data', onPause),
+            ValueListenableBuilder(
+              valueListenable: conn.activeWindow,
+              builder: (context, window, _) => btn(
+                window == null ? Icons.desktop_windows_outlined : Icons.web_asset,
+                'Choose a program or a screen',
+                onView,
+                active: window != null,
               ),
-              itemBuilder: (_) => [
-                for (final m in mons)
-                  PopupMenuItem(
-                    value: m.index,
-                    child: ListTile(
-                      leading: Icon(active == m.index ? Icons.radio_button_checked : Icons.radio_button_off),
-                      title: Text('Screen ${m.index + 1}${m.primary ? ' (main)' : ''}'),
-                      subtitle: Text('${m.name} · ${m.width}×${m.height}'),
-                    ),
-                  ),
-                const PopupMenuDivider(),
-                PopupMenuItem(
-                  value: AgentConnection.allMonitors,
-                  child: ListTile(
-                    leading: Icon(all ? Icons.radio_button_checked : Icons.radio_button_off),
-                    title: const Text('All screens side by side'),
-                  ),
-                ),
-              ],
-            );
-          },
-        );
-      },
+            ),
+            btn(Icons.keyboard_outlined, 'Keyboard', onKeyboard, active: keyboardOpen),
+            btn(
+              mode == ControlMode.touch ? Icons.touch_app_outlined : Icons.mouse_outlined,
+              mode == ControlMode.touch ? 'Touch mode' : 'Trackpad mode',
+              onMode,
+            ),
+            btn(Icons.keyboard_command_key, 'Special keys', onKeys),
+            ValueListenableBuilder(
+              valueListenable: sound.active,
+              builder: (context, on, _) => btn(
+                on ? Icons.volume_up_outlined : Icons.volume_off_outlined,
+                on ? 'Mute computer sound' : 'Play computer sound here',
+                onSound,
+                active: on,
+              ),
+            ),
+            _MicButton(mic: mic, onTap: onMic),
+            btn(Icons.tune, 'Quality and data', onDisplay),
+            btn(Icons.keyboard_arrow_down, 'Hide', onHide),
+            btn(Icons.close, 'Disconnect', onClose),
+          ]),
+        ),
+      ),
     );
   }
 }
@@ -912,40 +1010,39 @@ class _MicButton extends StatelessWidget {
 }
 
 class _DisplaySheet extends StatefulWidget {
-  const _DisplaySheet({required this.conn, required this.onChanged});
+  const _DisplaySheet({required this.conn});
   final AgentConnection conn;
-  final VoidCallback onChanged;
 
   @override
   State<_DisplaySheet> createState() => _DisplaySheetState();
 }
 
 class _DisplaySheetState extends State<_DisplaySheet> {
-  static const _presets = qualityPresets;
-
   @override
   Widget build(BuildContext context) {
     final conn = widget.conn;
     final text = Theme.of(context).textTheme;
+    final internet = conn.viaInternet;
+    final chosen = QualityChoice.of(internet: internet);
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Quality', style: text.titleMedium),
+          Text(internet ? 'Quality over the internet' : 'Quality on this network', style: text.titleMedium),
           const SizedBox(height: 10),
           SegmentedButton<int>(
             segments: [
-              for (var i = 0; i < _presets.length; i++)
-                ButtonSegment(value: i, label: Text(_presets[i].$1)),
+              for (final (i, p) in qualityPresets.indexed) ButtonSegment(value: i, label: Text(p.name)),
             ],
-            selected: {selectedQuality},
+            selected: {chosen},
+            showSelectedIcon: false,
             onSelectionChanged: (s) {
-              setState(() => selectedQuality = s.first);
+              setState(() => QualityChoice.set(s.first, internet: internet));
               applyQuality(conn);
             },
           ),
           const SizedBox(height: 4),
-          Text(_presets[selectedQuality].$2, style: text.bodySmall),
+          Text(internet ? qualityPresets[chosen].hint : 'Data limits apply only over the internet.', style: text.bodySmall),
           ValueListenableBuilder(
             valueListenable: conn.traffic,
             builder: (context, t, _) => t == null
@@ -958,42 +1055,6 @@ class _DisplaySheetState extends State<_DisplaySheet> {
                       style: text.bodySmall,
                     ),
                   ),
-          ),
-          ValueListenableBuilder(
-            valueListenable: conn.monitors,
-            builder: (context, mons, _) {
-              if (mons.length < 2) return const SizedBox.shrink();
-              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const SizedBox(height: 20),
-                Text('Screen', style: text.titleMedium),
-                const SizedBox(height: 6),
-                ValueListenableBuilder(
-                  valueListenable: conn.activeMonitor,
-                  builder: (context, active, _) => RadioGroup<int>(
-                    groupValue: active,
-                    onChanged: (i) {
-                      if (i == null) return;
-                      conn.selectMonitor(i);
-                      widget.onChanged();
-                    },
-                    child: Column(children: [
-                      for (final m in mons)
-                        RadioListTile<int>(
-                          value: m.index,
-                          contentPadding: EdgeInsets.zero,
-                          title: Text('Screen ${m.index + 1}${m.primary ? '  (main)' : ''}'),
-                          subtitle: Text('${m.name} · ${m.width} × ${m.height}'),
-                        ),
-                      const RadioListTile<int>(
-                        value: AgentConnection.allMonitors,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text('All screens side by side'),
-                      ),
-                    ]),
-                  ),
-                ),
-              ]);
-            },
           ),
         ]),
       ),

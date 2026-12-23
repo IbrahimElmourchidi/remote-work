@@ -112,6 +112,34 @@ class MonitorInfo {
       );
 }
 
+/// A program window that is open on the computer.
+class WindowInfo {
+  const WindowInfo({
+    required this.id,
+    required this.app,
+    required this.title,
+    required this.width,
+    required this.height,
+    required this.minimized,
+  });
+
+  final int id;
+  final String app;
+  final String title;
+  final int width;
+  final int height;
+  final bool minimized;
+
+  factory WindowInfo.fromJson(Map<String, dynamic> j) => WindowInfo(
+        id: j['id'] as int,
+        app: j['app'] as String? ?? '',
+        title: j['title'] as String? ?? '',
+        width: j['width'] as int? ?? 0,
+        height: j['height'] as int? ?? 0,
+        minimized: j['minimized'] as bool? ?? false,
+      );
+}
+
 /// An agent seen on the local network via mDNS.
 class NearbyAgent {
   const NearbyAgent({

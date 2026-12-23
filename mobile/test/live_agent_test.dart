@@ -1,12 +1,15 @@
 // Talks to a real agent. Skipped unless AGENT_PIN is set:
 //   AGENT_PIN=123456 flutter test test/live_agent_test.dart
 // (AGENT_HOST defaults to 127.0.0.1, AGENT_PORT to 47800.)
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show instantiateImageCodec;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_work/models/device.dart';
+import 'package:remote_work/models/quality.dart';
 import 'package:remote_work/services/agent_connection.dart';
 
 void main() {
@@ -24,18 +27,32 @@ void main() {
 
     final conn = await AgentConnection.pair(agent, pin: pin!);
     expect(conn.newToken, isNotNull);
-    var frames = 0;
-    await for (final f in conn.frames) {
+    conn.setQuality(qualityPresets[QualityChoice.of(internet: false)]); // starts the video
+    final frames = StreamIterator(conn.frames);
+    for (var n = 0; n < 5; n++) {
+      await frames.moveNext().timeout(const Duration(seconds: 5));
+      final f = frames.current;
       // The first picture is whole; later ones may only hold what changed.
-      final jpegs = [?f.jpeg, for (final p in f.patches) p.jpeg];
-      if (frames == 0) expect(f.jpeg, isNotNull);
-      for (final jpeg in jpegs) {
+      if (n == 0) expect(f.image, isNotNull);
+      for (final jpeg in [?f.image, for (final p in f.patches) p.image]) {
         expect(jpeg.sublist(0, 2), [0xFF, 0xD8]);
       }
       conn.ackFrame(f.id);
-      if (++frames == 5) break;
     }
     expect(conn.monitors.value, isNotEmpty);
+
+    // One program instead of the screen: a whole picture in its proportions.
+    conn.listWindows();
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    final window = conn.windows.value!.firstWhere((w) => !w.minimized);
+    conn.selectWindow(window);
+    do {
+      await frames.moveNext().timeout(const Duration(seconds: 5));
+      conn.ackFrame(frames.current.id);
+    } while (frames.current.image == null);
+    final picture = (await (await instantiateImageCodec(frames.current.image!)).getNextFrame()).image;
+    expect(picture.width / picture.height, closeTo(window.width / window.height, 0.02));
+    await frames.cancel();
 
     // All screens side by side, then 1 s of a 440 Hz tone as "microphone".
     conn.selectMonitor(AgentConnection.allMonitors);
@@ -58,6 +75,7 @@ void main() {
     );
     final again = await AgentConnection.auth(agent, deviceId: conn.device.id, token: conn.newToken!);
     expect(again.device.id, conn.device.id);
+    again.setQuality(qualityPresets[QualityChoice.of(internet: false)]);
     await Future<void>.delayed(const Duration(milliseconds: 2500));
     expect(again.latencyMs.value, isNotNull);
     expect(again.traffic.value!.downloaded, greaterThan(1000));
@@ -79,9 +97,9 @@ void main() {
     expect(soundBytes, greaterThan(100000));
 
     // Background pause/resume must not drop the connection.
-    again.setBackground(true);
+    again.setPaused(true);
     await Future<void>.delayed(const Duration(milliseconds: 300));
-    again.setBackground(false);
+    again.setPaused(false);
     again.close();
 
     // Messages: one sent while offline is replayed, a live one arrives at once,

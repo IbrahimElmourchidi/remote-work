@@ -7,24 +7,25 @@ import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
 
 import '../models/device.dart';
+import '../models/quality.dart';
 import '../models/traffic.dart';
 
 /// A part of the picture that changed.
-typedef Patch = ({int x, int y, Uint8List jpeg});
+typedef Patch = ({int x, int y, Uint8List image});
 
 /// One video frame from the agent (see `crates/protocol` for the layout):
 /// a whole picture, or patches for the previous one.
 class Frame {
-  const Frame(this.id, Uint8List this.jpeg, this.cursorX, this.cursorY)
+  const Frame(this.id, Uint8List this.image, this.cursorX, this.cursorY)
       : patches = const [],
         width = 0,
         height = 0;
-  const Frame.patch(this.id, this.patches, this.width, this.height, this.cursorX, this.cursorY) : jpeg = null;
+  const Frame.patch(this.id, this.patches, this.width, this.height, this.cursorX, this.cursorY) : image = null;
 
   final int id;
 
-  /// The whole picture; null for a patch frame.
-  final Uint8List? jpeg;
+  /// The whole picture (JPEG or WebP); null for a patch frame.
+  final Uint8List? image;
 
   /// Changed parts; empty when only the cursor moved.
   final List<Patch> patches;
@@ -33,7 +34,7 @@ class Frame {
   final int width;
   final int height;
 
-  /// Cursor position normalized to the active monitor; <0 when unknown.
+  /// Cursor position normalized to the picture; <0 when unknown.
   final double cursorX;
   final double cursorY;
 }
@@ -76,8 +77,12 @@ class AgentAuthException implements Exception {
 
 /// The computer did not answer at an address; the message says what to check.
 class AgentUnreachableException implements Exception {
-  AgentUnreachableException(this.message);
+  AgentUnreachableException(this.message, {this.answered = false});
   final String message;
+
+  /// The tunnel service answered that the computer is off. Unlike a phone
+  /// without a network, finding this out uses data every time.
+  final bool answered;
 
   @override
   String toString() => message;
@@ -85,10 +90,14 @@ class AgentUnreachableException implements Exception {
 
 /// A live remote-control session with one agent.
 class AgentConnection {
-  AgentConnection._(this._channel, this.endpoint);
+  AgentConnection._(this._socket, this.endpoint) : _channel = IOWebSocketChannel(_socket);
 
+  final WebSocket _socket;
   final IOWebSocketChannel _channel;
   final Endpoint endpoint;
+
+  /// Whether this uses mobile data or the ngrok quota.
+  bool get viaInternet => endpoint.secure;
 
   late final DeviceInfo device;
 
@@ -112,6 +121,15 @@ class AgentConnection {
 
   final monitors = ValueNotifier<List<MonitorInfo>>(const []);
   final activeMonitor = ValueNotifier<int>(0);
+
+  /// Open windows, as of the last [listWindows]; null until it is answered.
+  final windows = ValueNotifier<List<WindowInfo>?>(null);
+
+  /// The window shown instead of a screen, if any.
+  final activeWindow = ValueNotifier<WindowInfo?>(null);
+
+  /// Called when that window was closed; the main screen is shown again.
+  void Function()? onWindowClosed;
   final latencyMs = ValueNotifier<int?>(null);
 
   /// Data used so far; stays null with agents that don't report it.
@@ -133,10 +151,12 @@ class AgentConnection {
     _ping();
   }
 
-  /// App in background: stop video and latency pings so almost no data flows.
-  void setBackground(bool background) {
-    _send({'t': 'set_streaming', 'video': !background});
-    if (background) {
+  /// Nobody is looking: stop video and latency pings so almost no data flows.
+  /// When it resumes, only what changed meanwhile is sent.
+  void setPaused(bool paused) {
+    _send({'t': 'set_streaming', 'video': !paused});
+    _socket.pingInterval = Duration(seconds: paused ? 30 : 5);
+    if (paused) {
       _pingTimer?.cancel();
       _pingTimer = null;
     } else {
@@ -164,7 +184,7 @@ class AgentConnection {
     return _open(endpoint, {'t': 'auth', 'token': token});
   }
 
-  /// Messages-only connection: no video or sound, keep-alive every 30 s.
+  /// Messages-only connection: no video or sound, only a keep-alive.
   static Future<AgentConnection> listen(
     Endpoint endpoint, {
     required String deviceId,
@@ -238,24 +258,29 @@ class AgentConnection {
     Map<String, dynamic> hello, {
     bool lightweight = false,
   }) async {
-    final channel = IOWebSocketChannel.connect(
-      Uri(
-        scheme: endpoint.secure ? 'wss' : 'ws',
-        host: endpoint.host,
-        port: endpoint.port,
-        path: '/ws',
-      ),
-      connectTimeout: Duration(seconds: endpoint.secure ? 10 : 4),
-      pingInterval: Duration(seconds: lightweight ? 30 : 5),
+    final url = Uri(
+      scheme: endpoint.secure ? 'wss' : 'ws',
+      host: endpoint.host,
+      port: endpoint.port,
+      path: '/ws',
     );
+    final timeout = Duration(seconds: endpoint.secure ? 10 : 4);
+    final client = HttpClient()..connectionTimeout = timeout;
+    final WebSocket socket;
     try {
-      await channel.ready.timeout(Duration(seconds: endpoint.secure ? 11 : 5));
+      socket = await WebSocket.connect('$url', customClient: client).timeout(timeout);
     } catch (e) {
-      channel.sink.close();
-      throw endpoint.secure ? await _internetUnreachable(endpoint) : _lanUnreachable(endpoint);
+      client.close(force: true);
+      if (!endpoint.secure) throw _lanUnreachable(endpoint);
+      // Asking for the reason costs another request; nobody reads it in the background.
+      if (lightweight) throw AgentUnreachableException('$e', answered: e is WebSocketException);
+      throw await _internetUnreachable(endpoint);
     }
+    // While listening, a keep-alive a minute is about 10 MB a month.
+    socket.pingInterval = Duration(seconds: !lightweight ? 5 : endpoint.secure ? 60 : 30);
 
-    final conn = AgentConnection._(channel, endpoint);
+    final conn = AgentConnection._(socket, endpoint);
+    final channel = conn._channel;
     final authDone = Completer<void>();
 
     channel.stream.listen(
@@ -315,7 +340,14 @@ class AgentConnection {
         monitors.value = (m['monitors'] as List)
             .map((e) => MonitorInfo.fromJson(e as Map<String, dynamic>))
             .toList();
-        if (!_screenPicked) activeMonitor.value = m['active'] as int? ?? 0;
+        if (!_viewPicked) activeMonitor.value = m['active'] as int? ?? 0;
+      case 'windows':
+        windows.value =
+            (m['windows'] as List).map((e) => WindowInfo.fromJson(e as Map<String, dynamic>)).toList();
+      case 'window_closed':
+        activeWindow.value = null;
+        activeMonitor.value = 0;
+        onWindowClosed?.call();
       case 'traffic':
         traffic.value = Traffic.fromJson(m);
       case 'public_address':
@@ -360,7 +392,7 @@ class AgentConnection {
       patches.add((
         x: bd.getUint16(at, Endian.little),
         y: bd.getUint16(at + 2, Endian.little),
-        jpeg: Uint8List.sublistView(b, start, end),
+        image: Uint8List.sublistView(b, start, end),
       ));
       at = end;
     }
@@ -379,16 +411,26 @@ class AgentConnection {
   static const allMonitors = -1;
 
   /// The computer's list of screens may arrive after the choice was made.
-  bool _screenPicked = false;
+  bool _viewPicked = false;
 
   void selectMonitor(int index) {
-    _screenPicked = true;
+    _viewPicked = true;
+    activeWindow.value = null;
     activeMonitor.value = index;
     if (index == allMonitors) {
       _send({'t': 'show_all_monitors'});
     } else {
       _send({'t': 'select_monitor', 'index': index});
     }
+  }
+
+  void listWindows() => _send({'t': 'list_windows'});
+
+  /// Shows only this window, which also comes to the front on the computer.
+  void selectWindow(WindowInfo window) {
+    _viewPicked = true;
+    activeWindow.value = window;
+    _send({'t': 'select_window', 'id': window.id});
   }
 
   // ---- microphone ----
@@ -410,16 +452,24 @@ class AgentConnection {
     _channel.sink.add(msg);
   }
 
-  void setQuality({required int maxWidth, required int quality, required int maxFps}) =>
-      _send({
+  /// Also starts the video, and asks for a whole new picture.
+  void setQuality(QualityPreset p) => _send({
         't': 'set_quality',
-        'max_width': maxWidth,
-        'quality': quality,
-        'max_fps': maxFps,
+        'max_width': p.maxWidth,
+        'quality': viaInternet ? p.webp : p.jpeg,
+        'max_fps': viaInternet ? p.internetFps : 30,
         'patches': true,
+        'webp': viaInternet,
+        'max_bytes_per_sec': viaInternet ? p.bytesPerHour ~/ 3600 : 0,
       });
 
-  void _input(Map<String, dynamic> event) => _send({'t': 'input', 'event': event});
+  /// When the user last controlled the computer.
+  DateTime lastInput = DateTime.now();
+
+  void _input(Map<String, dynamic> event) {
+    lastInput = DateTime.now();
+    _send({'t': 'input', 'event': event});
+  }
 
   // ---- input helpers ----
 

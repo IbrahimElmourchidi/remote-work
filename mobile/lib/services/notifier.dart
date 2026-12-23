@@ -13,8 +13,11 @@ class Notifier {
   /// Called with a device id when a notification is tapped.
   static void Function(String deviceId)? onTap;
 
-  /// Device id of the notification that launched the app, if any.
-  static String? launchDeviceId;
+  /// Device id of the notification that opened the app's window, if any.
+  static Future<String?> launchDeviceId() async {
+    final launch = await _plugin.getNotificationAppLaunchDetails();
+    return launch?.didNotificationLaunchApp == true ? launch!.notificationResponse?.payload : null;
+  }
 
   static Future<void> init() async {
     await _plugin.initialize(
@@ -31,10 +34,6 @@ class Notifier {
         if (id != null && id.isNotEmpty) onTap?.call(id);
       },
     );
-    final launch = await _plugin.getNotificationAppLaunchDetails();
-    if (launch?.didNotificationLaunchApp == true) {
-      launchDeviceId = launch!.notificationResponse?.payload;
-    }
   }
 
   static Future<void> requestPermission() async {
@@ -98,6 +97,9 @@ class BackgroundKeeper {
       iosNotificationOptions: const IOSNotificationOptions(showNotification: false),
       foregroundTaskOptions: ForegroundTaskOptions(
         eventAction: ForegroundTaskEventAction.nothing(),
+        // The app's own code starts with the process (see App.kt).
+        autoRunOnBoot: true,
+        autoRunOnMyPackageReplaced: true,
         allowWakeLock: true,
         allowWifiLock: true,
       ),
