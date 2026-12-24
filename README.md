@@ -1,15 +1,24 @@
 # Remote Work
 
-Control your computer from your phone or tablet: see the screen or just one program,
-touch to control, type (including voice dictation), hear the computer and use the
-phone as its microphone, at home or from anywhere.
+Control your computer from your phone or tablet, at home or from anywhere.
 
-It is made for giving the computer a long task and leaving: stop the picture, and get a
-message when the task is done. Waiting for messages uses almost no data.
+It is made for giving the computer a long task and leaving: get a message when the task
+is done, and answer its questions from the notification. Waiting uses almost no data.
+
+- **Screen**: all of it or just one program. Zoom in, and that part is sent in full
+  detail, so small text is sharp. Type, dictate, hear the computer, be its microphone.
+- **Terminal**: a real one, not a picture of one. It keeps running when you leave, and
+  the same terminal can be opened on the computer with `rw term`.
+- **Questions**: scripts and AI agents ask, you tap an answer in the notification.
+  [Claude Code](#claude-code) can do this by itself while you are away.
+- **Files and clipboard**: look at files, download them, send photos and files from any
+  app's Share menu, copy on one side and paste on the other.
+- **Power**: see how the computer is doing; lock it, send it to sleep, restart it, or
+  wake it up.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Screen, mouse, keyboard, messages, access from anywhere | yes (X11) | yes | yes |
+| Screen, mouse, keyboard, terminal, files, messages, access from anywhere | yes (X11) | yes | yes |
 | Computer sound on the phone | yes | yes | yes, macOS 14.6 or newer |
 | Phone as microphone | yes | with [VB-Cable](https://vb-audio.com/Cable/) | with [BlackHole 2ch](https://existential.audio/blackhole/) |
 
@@ -38,6 +47,10 @@ Download from [Releases](../../releases), or from the latest run in
 Open the program on the computer and scan its QR code with the phone app (or tap
 the computer under "Nearby" and enter the PIN). The phone stores a token, so
 later it connects with one tap.
+
+Closing the window asks whether the program should keep running in the background. The
+window can also make it start with the computer. `rw open` or starting it again brings the
+window back.
 
 ## Access from anywhere
 
@@ -82,13 +95,16 @@ the app starts with everything that saves data:
 - **Quality "Saver"**: at most 0.1 GB an hour, however much moves on the screen. When
   there is more to show, it sends fewer pictures. Text stays readable.
 - **No computer sound** until you turn it on: it takes 0.7 GB an hour while something plays.
-- **Pause** (the first button) stops picture and sound; messages still arrive. This also
+- **Pause** (under More) stops picture and sound; messages still arrive. This also
   happens by itself after 3 minutes without a touch, and one minute after leaving the
   app the connection is closed.
-- Only the parts of the screen that change are sent, as WebP. Showing one program
-  instead of the screen leaves out everything that moves elsewhere.
+- Only the parts of the screen that change are sent, as WebP. What only scrolled is not
+  sent again: the phone moves it. Showing one program instead of the screen leaves out
+  everything that moves elsewhere.
+- **The terminal** instead of a picture of it: text is a tiny part of the data.
 
-Measured on a 1600×900 screen:
+Measured on a 1600×900 screen, before scrolling was sent as movement (a terminal that
+scrolls now takes about a fifth of what it did):
 
 | On the screen | Saver | Balanced |
 |---|---|---|
@@ -107,8 +123,15 @@ local network the app starts with Balanced and sound.
 Only the phone connection is exposed, never the local tools. New
 phones can't pair over the internet with the PIN, only with the one-time key inside
 the QR code. Traffic is encrypted between the phone and ngrok or Cloudflare, and between
-them and the computer, but the service itself could read it. On the local network it is not
-encrypted.
+them and the computer, but the service itself could read it.
+
+On the local network the connection is encrypted too. The computer makes its own
+certificate, and the phone learns it from the QR code (or when it is paired with the PIN).
+Later it talks to no other computer, even one with the same address. Phones with an older
+version of the app still connect, without encryption.
+
+A paired phone can do what you can do at the computer: control it, run commands, read and
+write your files. Remove lost phones in the Remote Work window.
 
 ### See what was used
 
@@ -122,6 +145,37 @@ rw usage
 
 Finished sessions and monthly totals are kept in `usage.json`, next to the settings.
 TCP/IP and TLS overhead, a few percent, is not included.
+
+## Terminal
+
+"Terminal" on the phone opens your shell on the computer. Leave it, lose the connection or
+restart the app: what runs in it goes on, and the phone shows it again. On the computer:
+
+```bash
+rw term                 # a terminal you can continue on the phone
+rw term claude          # a program in it
+rw term --list
+rw term --join 2        # continue one that the phone opened
+```
+
+Above the keyboard are the keys phones don't have; Ctrl and Alt stay on for the next key.
+The pencil opens a normal text field: for dictation, Arabic, or a long prompt. "My commands"
+keeps what you run often one tap away, and "Send a file or picture" uploads it and types its
+path, which is how to show a screenshot to an AI agent. Pinch to change the text size.
+
+## Files, clipboard, power
+
+- **Files** shows the folders of the computer. Pictures and texts open right there;
+  downloads go to the phone's Downloads and continue after a lost connection.
+- **Share → Send to computer** in any Android app puts photos and files into the computer's
+  Downloads, and text on its clipboard.
+- **Copy from computer** takes what is selected there; **Paste to computer** types what was
+  copied on the phone.
+- **Power** shows processor, memory, disk and battery, and locks the computer, turns its
+  screen off, sends it to sleep, restarts it or shuts it down. **Wake it up** works from the
+  same network, if Wake-on-LAN is on in the computer's settings.
+- **Tell me when it stops** (under More): leave a program working, and get a message with a
+  picture once nothing changes in its window anymore.
 
 ## Show one program
 
@@ -137,17 +191,40 @@ not, the Remote Work window shows a button that installs it.
 
 ```bash
 rw notify "Build done" "All 212 tests passed"   # title, then text
+rw notify "Look" --screenshot                   # with a picture of the screen
 rw run -- cargo test                            # runs it, then says how it ended and how long it took
 rw run --name "Nightly backup" -- ./backup.sh
+rw send report.pdf                              # a file to download on the phone
+```
+
+`rw ask` waits for your answer and prints it. On the phone the choices are buttons in the
+notification; without choices you write the answer there.
+
+```bash
+answer=$(rw ask "Which server?" -o Staging -o Production --timeout 10m)
+rw confirm "Deploy now?" && ./deploy.sh         # exit code 0 for yes, 1 for no, 2 for no answer
 ```
 
 Any program or AI agent that can run a command can use it. For example, put this in the
 instructions of your agent (`CLAUDE.md`, `AGENTS.md`, …):
 
 ```
-When you finish a task, or need an answer from me, run:
+When you finish a task, run:
 rw notify "<what happened, in a few words>" "<details in one or two sentences>"
+When you need a decision from me, run this and use what it prints:
+rw ask "<question>" -o "<choice>" -o "<another choice>" --text
 ```
+
+### Claude Code
+
+```bash
+rw connect claude        # `rw disconnect claude` undoes it
+```
+
+or the button in the Remote Work window. From then on, when nobody has touched the computer
+for a minute, Claude Code's permission requests and questions appear on the phone with their
+choices, and a message arrives when it is done. While you are at the computer, it asks there
+as always. This adds hooks to `~/.claude/settings.json` and leaves everything else in it alone.
 
 Messages arrive while the app is closed, after the phone restarts, and those sent while
 the phone was offline come later. Only "Force stop" in Android's settings ends this, until
@@ -158,8 +235,10 @@ Work to run in the background if messages come late.
 
 ```
 crates/protocol   wire protocol shared by agent and app (JSON + binary over WebSocket)
-crates/agent      desktop agent (Rust): screen capture, input injection, pairing, mDNS, tunnels
-mobile/           phone app (Flutter): saved computers, LAN discovery, QR pairing, remote view
+crates/agent      desktop agent (Rust): screen capture, input injection, terminals, files, pairing,
+                  mDNS, tunnels; and the `rw` command
+mobile/           phone app (Flutter): saved computers, LAN discovery, QR pairing, remote view,
+                  terminal, files, questions
 ```
 
 ```bash
@@ -180,11 +259,14 @@ The agent listens on TCP 47800 and uses mDNS (UDP 5353); allow both in a firewal
 | Two-finger slide | scroll | scroll |
 | Two-finger tap | right click | right click |
 | Pinch | zoom view | zoom view |
+| Three-finger slide | move the zoomed view | move the zoomed view |
+
+A keyboard connected to the phone works too, with its shortcuts.
 
 ## Test against a live agent
 
 ```bash
-AGENT_PIN=123456 flutter test test/live_agent_test.dart   # inside mobile/
+AGENT_PIN=123456 flutter test test/live_agent_test.dart   # inside mobile/; needs target/debug/rw
 ```
 
 ## Releases
