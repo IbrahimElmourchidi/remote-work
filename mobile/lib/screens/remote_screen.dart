@@ -1,18 +1,22 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-import '../models/device.dart';
+import '../models/computer.dart';
 import '../models/quality.dart';
 import '../models/traffic.dart';
 import '../services/agent_connection.dart';
 import '../services/desktop_audio_player.dart';
 import '../services/frame_composer.dart';
+import '../services/hardware_keys.dart';
 import '../services/mic_streamer.dart';
+import '../services/prefs.dart';
+import '../services/view_geometry.dart';
+import '../widgets/key_bar.dart';
 import '../widgets/keys_sheet.dart';
 import '../widgets/view_sheet.dart';
 
@@ -20,10 +24,6 @@ enum ControlMode { touch, trackpad }
 
 void applyQuality(AgentConnection conn) =>
     conn.setQuality(qualityPresets[QualityChoice.of(internet: conn.viaInternet)]);
-
-/// What each computer showed last, by device id: opening it again shows the
-/// same program instead of the whole screen. Kept while the app runs.
-final _lastView = <String, ({int screen, WindowInfo? window})>{};
 
 /// Full-screen remote view.
 ///
@@ -33,10 +33,15 @@ final _lastView = <String, ({int screen, WindowInfo? window})>{};
 /// * Trackpad mode: slide = move the cursor, tap = click at the cursor,
 ///   long-press then slide = drag.
 /// * Both: two-finger slide = scroll, two-finger tap = right click,
-///   pinch = zoom the view.
+///   pinch = zoom the view, three-finger slide = move the zoomed view.
+///
+/// Zoomed in, only the visible part is sent, in full detail.
 class RemoteScreen extends StatefulWidget {
-  const RemoteScreen({super.key, required this.conn, required this.reconnect});
+  const RemoteScreen({super.key, required this.conn, required this.reconnect, this.name});
   final AgentConnection conn;
+
+  /// What the user calls this computer.
+  final String? name;
 
   /// Opens a new connection to the same computer after this one was lost.
   final Future<AgentConnection> Function() reconnect;
@@ -51,18 +56,23 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
   bool _reconnecting = false;
 
   final _composer = FrameComposer();
-  ui.Image? get _image => _composer.image;
   Offset _cursor = const Offset(-1, -1);
-  ControlMode _mode = ControlMode.touch;
+  ControlMode _mode = Prefs.trackpad ? ControlMode.trackpad : ControlMode.touch;
+  bool _hasPicture = false;
+
+  /// Repaints the picture without building the buttons around it again.
+  final _repaint = _Signal();
 
   // fps counter
   int _framesThisSecond = 0;
-  int _fps = 0;
+  final _fps = ValueNotifier(0);
   Timer? _fpsTimer;
 
-  // View transform: the rect the desktop image occupies on screen.
-  Size _viewport = Size.zero;
-  Rect? _zoomRect; // null = fit to screen
+  // What part of the picture is where on the screen.
+  final _geo = ViewGeometry();
+  final _zoomed = ValueNotifier(false);
+  Rect? _region; // the part the computer sends; null = all of it
+  Timer? _regionTimer;
 
   // Raw pointer bookkeeping (for two-finger tap detection).
   int _activePointers = 0;
@@ -85,6 +95,10 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
   final _textCtrl = TextEditingController(text: _sentinel);
   final _textFocus = FocusNode();
   bool _keyboardOpen = false;
+  double _keyboardHeight = 0;
+  final _modifiers = StickyModifiers();
+  final _keysFocus = FocusNode();
+  final _subs = <StreamSubscription<void>>[];
 
   bool _toolbarVisible = true;
 
@@ -98,21 +112,22 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     WakelockPlus.enable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _fps != _framesThisSecond) setState(() => _fps = _framesThisSecond);
+      _fps.value = _framesThisSecond;
       _framesThisSecond = 0;
       _pauseWhenForgotten();
     });
     _textCtrl.addListener(_onTextChanged);
     // Sound is on by default, like sitting at the computer, except where it
     // would use mobile data: it takes more than the picture.
-    _attach(sound: !conn.viaInternet, view: _lastView[conn.device.id]);
+    _attach(sound: !conn.viaInternet, view: Prefs.view(conn.device.id));
   }
 
   // ---------------------------------------------------------------- connection
 
   /// Starts using [conn].
-  void _attach({required bool sound, ({int screen, WindowInfo? window})? view}) {
+  void _attach({required bool sound, LastView? view}) {
     final c = conn;
+    _region = null;
     _mic = MicStreamer(c);
     _sound = DesktopAudioPlayer(c);
     // Before the quality, which starts the video: otherwise a picture of the
@@ -125,6 +140,14 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     c.onWindowClosed = _onWindowClosed;
     applyQuality(c);
     c.desktopAudioError.addListener(_onSoundError);
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs
+      ..clear()
+      ..add(c.errors.listen(_notice))
+      ..add(c.clipboard.listen(_onClipboard));
+    _viewChanged();
     if (sound) _sound.start();
     _pumpFrames(c);
     c.closed.then((_) => _onLost());
@@ -147,10 +170,9 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       _micWasOn = _mic.active.value;
     }
     old.desktopAudioError.removeListener(_onSoundError);
-    final (mic, player) = (_mic, _sound);
+    // The phone's sound system may take seconds to stop: no reason to wait.
+    final silent = Future.wait([_mic.dispose(), _sound.dispose()]).catchError((_) => const <void>[]);
     setState(() => _reconnecting = true);
-    await mic.dispose();
-    await player.dispose();
 
     AgentConnection? next;
     Object? error;
@@ -185,21 +207,18 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       conn = next!;
       _reconnecting = false;
     });
-    _attach(sound: _soundWasOn && !_still, view: view);
-    if (_still) {
-      conn.setPaused(true);
-    } else if (_micWasOn) {
-      _mic.start();
-    }
+    _attach(sound: false, view: view);
+    if (_still) return conn.setPaused(true);
+    final (mic, sound) = (_mic, _sound);
+    await silent;
+    if (!mounted || _still || conn != next) return;
+    if (_soundWasOn) sound.start();
+    if (_micWasOn) mic.start();
   }
 
-  static const _reconnectDelays = [
-    Duration(milliseconds: 300),
-    Duration(seconds: 1),
-    Duration(seconds: 2),
-    Duration(seconds: 4),
-    Duration(seconds: 8),
-    Duration(seconds: 15),
+  /// Short ones first: most often the network was gone for a moment.
+  static final _reconnectDelays = [
+    for (final ms in [300, 700, 1000, 2000, 2000, 3000, 3000, 5000, 5000, 8000, 10000, 15000]) Duration(milliseconds: ms),
   ];
 
   // ---------------------------------------------------------------- pausing
@@ -283,9 +302,14 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.removeObserver(this);
     _fpsTimer?.cancel();
     _hangUp?.cancel();
-    _lastView[conn.device.id] = (screen: conn.activeMonitor.value, window: conn.activeWindow.value);
+    _regionTimer?.cancel();
+    for (final s in _subs) {
+      s.cancel();
+    }
+    Prefs.setView(conn.device.id, (screen: conn.activeMonitor.value, window: conn.activeWindow.value));
     _textCtrl.dispose();
     _textFocus.dispose();
+    _keysFocus.dispose();
     _composer.dispose();
     if (!_reconnecting) {
       _mic.dispose();
@@ -305,7 +329,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       try {
         await _composer.apply(f);
         if (!mounted) break;
-        setState(() => _cursor = Offset(f.cursorX, f.cursorY));
+        _onPicture(Offset(f.cursorX, f.cursorY));
         _framesThisSecond++;
       } catch (e) {
         debugPrint('frame decode failed: $e');
@@ -316,43 +340,47 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     }
   }
 
+  void _onPicture(Offset cursor) {
+    final image = _composer.image;
+    if (image != null) _geo.setPicture(Size(image.width.toDouble(), image.height.toDouble()));
+    final moved = cursor != _cursor;
+    _cursor = cursor;
+    if (moved) {
+      _geo.focusOn(cursor);
+      // The cursor must not leave the visible part; with touch, the finger is there.
+      final mine = DateTime.now().difference(conn.lastInput) < const Duration(seconds: 1);
+      if (_mode == ControlMode.trackpad && mine && !_zooming && _geo.follow(cursor)) _viewChanged();
+    }
+    _repaint.now();
+    if (!_hasPicture && image != null) setState(() => _hasPicture = true);
+  }
+
   // ---------------------------------------------------------------- geometry
 
-  Rect get _fitRect {
-    final img = _image;
-    if (img == null || _viewport.isEmpty) return Offset.zero & _viewport;
-    final s = math.min(_viewport.width / img.width, _viewport.height / img.height);
-    final w = img.width * s, h = img.height * s;
-    return Rect.fromLTWH((_viewport.width - w) / 2, (_viewport.height - h) / 2, w, h);
-  }
-
-  Rect get _imageRect => _zoomRect ?? _fitRect;
-
-  double get _zoom => _imageRect.width / math.max(_fitRect.width, 1);
-
   /// Screen position → normalized desktop position.
-  Offset _toDesktop(Offset p) {
-    final r = _imageRect;
-    return Offset(
-      ((p.dx - r.left) / r.width).clamp(0.0, 1.0),
-      ((p.dy - r.top) / r.height).clamp(0.0, 1.0),
-    );
+  Offset _toDesktop(Offset p) => _geo.toPicture(p);
+
+  /// After zooming, moving or turning: repaints now, and asks for the part that
+  /// is visible once the fingers rest.
+  void _viewChanged() {
+    _zoomed.value = _geo.zoom > 1.02;
+    _repaint.now();
+    if (!conn.has('region')) return;
+    _regionTimer ??= Timer(const Duration(milliseconds: 150), () {
+      _regionTimer = null;
+      if (!mounted || conn.isClosed) return;
+      final wanted = _geo.region(_region);
+      if (wanted == _region) return;
+      _region = wanted;
+      conn.setRegion(wanted);
+    });
   }
 
-  void _applyZoom(double zoom, Offset focal, Offset pan) {
-    final fit = _fitRect;
-    final cur = _imageRect;
-    zoom = zoom.clamp(1.0, 6.0);
-    if (zoom <= 1.01) {
-      setState(() => _zoomRect = null);
-      return;
-    }
-    final w = fit.width * zoom, h = fit.height * zoom;
-    var left = focal.dx - (focal.dx - cur.left) * (w / cur.width) + pan.dx;
-    var top = focal.dy - (focal.dy - cur.top) * (h / cur.height) + pan.dy;
-    left = w <= _viewport.width ? (_viewport.width - w) / 2 : left.clamp(_viewport.width - w, 0.0);
-    top = h <= _viewport.height ? (_viewport.height - h) / 2 : top.clamp(_viewport.height - h, 0.0);
-    setState(() => _zoomRect = Rect.fromLTWH(left, top, w, h));
+  /// Before another screen or window is chosen.
+  void _resetView() {
+    _geo.reset();
+    if (_region != null) conn.setRegion(_region = null);
+    _viewChanged();
   }
 
   // ---------------------------------------------------------------- gestures
@@ -395,6 +423,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     if (_maxPointers > 1) return; // part of a two-finger tap
     if (_mode == ControlMode.touch) {
       final p = _toDesktop(d.localPosition);
+      _geo.focusOn(p);
       conn.moveTo(p.dx, p.dy);
     }
     conn.button('left', 'click');
@@ -427,7 +456,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
   void _onScaleStart(ScaleStartDetails d) {
     _dragging = false;
     _zooming = false;
-    _zoomAtStart = _zoom;
+    _zoomAtStart = _geo.zoom;
     _dragOrigin = d.localFocalPoint;
     _scrollAccum = Offset.zero;
   }
@@ -440,7 +469,11 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       }
       if (!_zooming && (d.scale - 1).abs() > 0.08) _zooming = true;
       if (_zooming) {
-        _applyZoom(_zoomAtStart * d.scale, d.localFocalPoint, d.focalPointDelta);
+        _geo.zoomTo(_zoomAtStart * d.scale, d.localFocalPoint, d.focalPointDelta);
+        _viewChanged();
+      } else if (d.pointerCount > 2) {
+        _geo.zoomTo(_geo.zoom, d.localFocalPoint, d.focalPointDelta);
+        _viewChanged();
       } else {
         _scroll(d.focalPointDelta);
       }
@@ -478,7 +511,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
         : idx == AgentConnection.allMonitors
         ? mons.fold<int>(0, (sum, m) => sum + m.width)
         : (mons.isNotEmpty && idx >= 0 && idx < mons.length ? mons[idx].width : 1920);
-    final pxPerPoint = deskW / math.max(_imageRect.width, 1);
+    final pxPerPoint = deskW / math.max(_geo.rect.width, 1);
     final accel = 1.0 + math.min(delta.distance / 12, 2.0);
     final v = delta * pxPerPoint * accel;
     final dx = v.dx.round(), dy = v.dy.round();
@@ -519,17 +552,17 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       final added = t.substring(_sentinel.length);
       final parts = added.split('\n');
       for (var i = 0; i < parts.length; i++) {
-        if (parts[i].isNotEmpty) conn.text(parts[i]);
-        if (i < parts.length - 1) conn.key('enter');
+        if (parts[i].isNotEmpty) _type(parts[i]);
+        if (i < parts.length - 1) _pressKey('enter');
       }
     } else if (_sentinel.startsWith(t)) {
       for (var i = 0; i < _sentinel.length - t.length; i++) {
-        conn.key('backspace');
+        _pressKey('backspace');
       }
     } else {
       // Keyboard replaced the whole value (e.g. autocorrect); send what we can.
       final trimmed = t.trimLeft();
-      if (trimmed.isNotEmpty) conn.text(trimmed);
+      if (trimmed.isNotEmpty) _type(trimmed);
     }
     _textCtrl.value = const TextEditingValue(
       text: _sentinel,
@@ -543,19 +576,94 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       _textFocus.requestFocus();
       SystemChannels.textInput.invokeMethod('TextInput.show');
     } else {
-      _textFocus.unfocus();
+      _keyboardHeight = 0;
+      _modifiers.take();
+      _keysFocus.requestFocus();
     }
+  }
+
+  /// With Ctrl or another modifier on, the next letter is a shortcut.
+  void _type(String text) {
+    final modifiers = _modifiers.take();
+    if (modifiers.isEmpty) return conn.text(text);
+    final first = text.characters.first;
+    conn.key({'char': first.toLowerCase()}, modifiers);
+    if (text.length > first.length) conn.text(text.substring(first.length));
+  }
+
+  void _pressKey(Object key) => conn.key(key, _modifiers.take());
+
+  /// The keyboard was closed with the back button or gesture.
+  void _onKeyboardHeight(double height) {
+    if (_keyboardOpen && _keyboardHeight > 0 && height == 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _keyboardOpen) _toggleKeyboard();
+      });
+    }
+    _keyboardHeight = height;
+  }
+
+  /// Keys of a keyboard connected to the phone.
+  KeyEventResult _onHardwareKey(FocusNode _, KeyEvent e) {
+    if (_still || _reconnecting) return KeyEventResult.ignored;
+    final k = hardwareKey(e, HardwareKeyboard.instance.logicalKeysPressed);
+    if (k == null) return KeyEventResult.ignored;
+    k.text != null ? conn.text(k.text!) : conn.key(k.key!, k.modifiers);
+    return KeyEventResult.handled;
+  }
+
+  // ---------------------------------------------------------------- clipboard
+
+  bool _copying = false;
+
+  void _copyFromComputer() {
+    _copying = true;
+    conn.getClipboard(copy: true);
+  }
+
+  Future<void> _onClipboard(String? text) async {
+    if (!_copying || !mounted) return;
+    _copying = false;
+    if (text == null || text.isEmpty) return _notice('Select some text on the computer first.');
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    final line = text.trim().split('\n').first;
+    _notice('Copied: ${line.length > 60 ? '${line.substring(0, 60)}…' : line}');
+  }
+
+  Future<void> _pasteToComputer() async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (!mounted) return;
+    if (text == null || text.isEmpty) return _notice('There is no text on the phone\'s clipboard.');
+    conn.setClipboard(text, paste: true);
+  }
+
+  // ---------------------------------------------------------------- watching
+
+  static const _quietSeconds = 15;
+
+  void _toggleWatch() {
+    if (conn.watching.value != null) {
+      conn.watch(null);
+      return _notice('You will not get a message.');
+    }
+    conn.watch(_quietSeconds);
+    _notice('You get a message when nothing has moved here for $_quietSeconds seconds. You can leave now.');
   }
 
   // ---------------------------------------------------------------- view, sound & mic
 
-  void _notice(String text) => ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text)));
+  void _notice(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text)));
+  }
 
   void _onWindowClosed() {
     if (!mounted) return;
-    setState(() => _zoomRect = null);
+    _region = null; // the main screen is sent whole
+    _resetView();
     _notice('That window was closed. Showing the main screen.');
   }
 
@@ -573,7 +681,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
     final err = conn.desktopAudioError.value;
     if (err == null || !mounted) return;
     _sound.stop();
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Computer sound: $err')));
+    _notice('Computer sound: $err');
   }
 
   Future<void> _toggleMic() async {
@@ -583,9 +691,7 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       return;
     }
     final err = await _mic.start();
-    if (err != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
-    }
+    if (err != null && mounted) _notice(err);
   }
 
   // ---------------------------------------------------------------- sheets
@@ -611,7 +717,54 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (ctx) => ViewSheet(conn: conn, onChanged: () => setState(() => _zoomRect = null)),
+      builder: (ctx) => ViewSheet(conn: conn, beforeChange: _resetView),
+    );
+  }
+
+  Future<void> _showMore() async {
+    final action = await showModalBottomSheet<VoidCallback>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => _MoreSheet(conn: conn, actions: [
+        (Icons.keyboard_command_key, 'Keys', null, _showKeys),
+        (Icons.content_copy, 'Copy from computer', 'clipboard', _copyFromComputer),
+        (Icons.content_paste_go, 'Paste to computer', 'clipboard', _pasteToComputer),
+        (Icons.notifications_active_outlined, 'Tell me when it stops', 'watch', _toggleWatch),
+        (Icons.tune, 'Quality and data', null, _showDisplay),
+        (Icons.pause, 'Pause', null, _pause),
+        (Icons.terminal, 'Terminal', 'terminal', () => _leave(GoTo.terminal)),
+        (Icons.folder_outlined, 'Files', 'files', () => _leave(GoTo.files)),
+        (Icons.power_settings_new, 'Lock, sleep…', 'system', () => _leave(GoTo.power)),
+        (Icons.gesture, 'Gestures', null, _showGestures),
+      ]),
+    );
+    if (mounted) action?.call();
+  }
+
+  void _leave([GoTo? next]) => Navigator.of(context).pop(next);
+
+  void _showGestures() {
+    const all = [
+      ('Tap', 'Click (in trackpad mode: where the cursor is)'),
+      ('Hold', 'Right click (in trackpad mode: hold and slide to drag)'),
+      ('Slide', 'Drag (in trackpad mode: move the cursor)'),
+      ('Two-finger tap', 'Right click'),
+      ('Two-finger slide', 'Scroll'),
+      ('Pinch', 'Zoom; text gets as sharp as on the computer'),
+      ('Three-finger slide', 'Move the zoomed picture'),
+    ];
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            for (final (what, does) in all) ListTile(dense: true, title: Text(what), subtitle: Text(does)),
+          ]),
+        ),
+      ),
     );
   }
 
@@ -620,132 +773,251 @@ class _RemoteScreenState extends State<RemoteScreen> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    _onKeyboardHeight(keyboard);
     return Scaffold(
       backgroundColor: Colors.black,
+      // The picture keeps its size; [ViewGeometry] keeps what matters visible.
+      resizeToAvoidBottomInset: false,
       body: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: (_) => _lastTouch = DateTime.now(),
         child: Stack(
-        children: [
-          Positioned.fill(
-            child: LayoutBuilder(builder: (context, box) {
-              final size = box.biggest;
-              if (size != _viewport) {
-                _viewport = size;
-                _zoomRect = null;
-              }
-              return Listener(
-                onPointerDown: _onPointerDown,
-                onPointerMove: _onPointerMove,
-                onPointerUp: _onPointerUp,
-                onPointerCancel: _onPointerUp,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapUp: _onTapUp,
-                  onLongPressStart: _onLongPressStart,
-                  onLongPressMoveUpdate: _onLongPressMove,
-                  onLongPressEnd: _onLongPressEnd,
-                  onScaleStart: _onScaleStart,
-                  onScaleUpdate: _onScaleUpdate,
-                  onScaleEnd: _onScaleEnd,
-                  child: CustomPaint(
-                    size: size,
-                    painter: _DesktopPainter(_image, _imageRect, _cursor),
-                  ),
-                ),
-              );
-            }),
-          ),
-          if (_image == null && !_reconnecting) const Center(child: CircularProgressIndicator()),
-
-          // Off-screen text field that receives the phone keyboard.
-          Positioned(
-            left: -1000,
-            top: 0,
-            width: 200,
-            child: TextField(
-              controller: _textCtrl,
-              focusNode: _textFocus,
-              autocorrect: false,
-              enableSuggestions: true,
-              keyboardType: TextInputType.multiline,
-              maxLines: null,
-              onTapOutside: (_) {},
-            ),
-          ),
-
-          // Stats chip.
-          Positioned(
-            top: MediaQuery.paddingOf(context).top + 8,
-            left: 12,
-            child: _StatsChip(fps: _fps, conn: conn),
-          ),
-
-          // Toolbar.
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: MediaQuery.paddingOf(context).bottom + 12,
-            child: Center(
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 180),
-                child: _toolbarVisible
-                    ? _Toolbar(
-                        key: const ValueKey('bar'),
-                        conn: conn,
-                        mic: _mic,
-                        onMic: _toggleMic,
-                        sound: _sound,
-                        onSound: _toggleSound,
-                        onView: _showViews,
-                        onPause: _pause,
-                        mode: _mode,
-                        keyboardOpen: _keyboardOpen,
-                        onKeyboard: _toggleKeyboard,
-                        onMode: () => setState(() => _mode =
-                            _mode == ControlMode.touch ? ControlMode.trackpad : ControlMode.touch),
-                        onKeys: _showKeys,
-                        onDisplay: _showDisplay,
-                        onHide: () => setState(() => _toolbarVisible = false),
-                        onClose: () => Navigator.of(context).pop(),
-                      )
-                    : IconButton.filledTonal(
-                        key: const ValueKey('handle'),
-                        onPressed: () => setState(() => _toolbarVisible = true),
-                        icon: const Icon(Icons.keyboard_arrow_up),
-                        style: IconButton.styleFrom(
-                          backgroundColor: scheme.surfaceContainerHigh.withValues(alpha: 0.7),
-                        ),
+          children: [
+            Positioned.fill(
+              child: LayoutBuilder(builder: (context, box) {
+                _geo.layout(box.biggest, _keyboardOpen ? keyboard + KeyBar.height : 0);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _viewChanged();
+                });
+                return Listener(
+                  onPointerDown: _onPointerDown,
+                  onPointerMove: _onPointerMove,
+                  onPointerUp: _onPointerUp,
+                  onPointerCancel: _onPointerUp,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: _onTapUp,
+                    onLongPressStart: _onLongPressStart,
+                    onLongPressMoveUpdate: _onLongPressMove,
+                    onLongPressEnd: _onLongPressEnd,
+                    onScaleStart: _onScaleStart,
+                    onScaleUpdate: _onScaleUpdate,
+                    onScaleEnd: _onScaleEnd,
+                    child: Focus(
+                      focusNode: _keysFocus,
+                      autofocus: true,
+                      onKeyEvent: _onHardwareKey,
+                      child: RepaintBoundary(
+                        child: CustomPaint(size: box.biggest, painter: _DesktopPainter(this, repaint: _repaint)),
                       ),
+                    ),
+                  ),
+                );
+              }),
+            ),
+            if (!_hasPicture && !_reconnecting) const Center(child: CircularProgressIndicator()),
+
+            // Off-screen text field that receives the phone keyboard.
+            Positioned(
+              left: -1000,
+              top: 0,
+              width: 200,
+              child: TextField(
+                controller: _textCtrl,
+                focusNode: _textFocus,
+                autocorrect: false,
+                enableSuggestions: true,
+                keyboardType: TextInputType.multiline,
+                maxLines: null,
+                onTapOutside: (_) {},
               ),
             ),
-          ),
 
-          if (_paused && !_reconnecting)
-            Positioned.fill(child: _PausedCover(forgotten: _forgotten, onResume: _resume, onLeave: () => Navigator.of(context).pop())),
+            // Hidden together with the toolbar, so nothing is in the way.
+            if (_toolbarVisible && !_keyboardOpen)
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + 8,
+                left: 12,
+                child: IgnorePointer(child: _StatsChip(name: widget.name ?? conn.device.name, fps: _fps, conn: conn)),
+              ),
+            Positioned(
+              top: MediaQuery.paddingOf(context).top + 8,
+              right: 12,
+              child: ValueListenableBuilder(
+                valueListenable: _zoomed,
+                builder: (context, on, _) => on
+                    ? IconButton.filledTonal(
+                        tooltip: 'Show everything',
+                        onPressed: () {
+                          _geo.reset();
+                          _viewChanged();
+                        },
+                        icon: const Icon(Icons.zoom_out_map),
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
 
-          // Covers everything: there is no connection to control anything with.
-          if (_reconnecting)
-            Positioned.fill(
-              child: ColoredBox(
-                color: Colors.black54,
+            if (_keyboardOpen)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: keyboard,
+                child: KeyBar(
+                  modifiers: _modifiers,
+                  modifierKeys: const [('Ctrl', 'ctrl'), ('Alt', 'alt'), ('Shift', 'shift'), ('Win ⌘', 'meta')],
+                  keys: _barKeys,
+                  onKey: _pressKey,
+                  leading: [
+                    IconButton(tooltip: 'Close keyboard', onPressed: _toggleKeyboard, icon: const Icon(Icons.keyboard_hide_outlined)),
+                  ],
+                  trailing: [
+                    if (conn.has('clipboard')) ...[
+                      IconButton(tooltip: 'Copy from computer', onPressed: _copyFromComputer, icon: const Icon(Icons.content_copy, size: 20)),
+                      IconButton(tooltip: 'Paste to computer', onPressed: _pasteToComputer, icon: const Icon(Icons.content_paste_go, size: 20)),
+                    ],
+                  ],
+                ),
+              )
+            else
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: MediaQuery.paddingOf(context).bottom + 12,
                 child: Center(
-                  child: Card(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 18, 12, 18),
-                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        const SizedBox.square(dimension: 22, child: CircularProgressIndicator(strokeWidth: 3)),
-                        const SizedBox(width: 16),
-                        const Text('Reconnecting…'),
-                        const SizedBox(width: 12),
-                        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Leave')),
-                      ]),
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 180),
+                    child: _toolbarVisible
+                        ? _Toolbar(
+                            key: const ValueKey('bar'),
+                            conn: conn,
+                            mic: _mic,
+                            onMic: _toggleMic,
+                            sound: _sound,
+                            onSound: _toggleSound,
+                            onView: _showViews,
+                            mode: _mode,
+                            onKeyboard: _toggleKeyboard,
+                            onMode: () {
+                              setState(() => _mode =
+                                  _mode == ControlMode.touch ? ControlMode.trackpad : ControlMode.touch);
+                              Prefs.trackpad = _mode == ControlMode.trackpad;
+                              _notice(_mode == ControlMode.trackpad
+                                  ? 'Trackpad: slide to move the cursor, tap to click.'
+                                  : 'Touch: tap where you want to click.');
+                            },
+                            onMore: _showMore,
+                            onHide: () => setState(() => _toolbarVisible = false),
+                            onClose: _leave,
+                          )
+                        : IconButton.filledTonal(
+                            key: const ValueKey('handle'),
+                            tooltip: 'Show buttons',
+                            onPressed: () => setState(() => _toolbarVisible = true),
+                            icon: const Icon(Icons.keyboard_arrow_up),
+                            style: IconButton.styleFrom(
+                              backgroundColor: scheme.surfaceContainerHigh.withValues(alpha: 0.7),
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+
+            if (_paused && !_reconnecting)
+              Positioned.fill(child: _PausedCover(forgotten: _forgotten, onResume: _resume, onLeave: _leave)),
+
+            // Covers everything: there is no connection to control anything with.
+            if (_reconnecting)
+              Positioned.fill(
+                child: ColoredBox(
+                  color: Colors.black54,
+                  child: Center(
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 18, 12, 18),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          const SizedBox.square(dimension: 22, child: CircularProgressIndicator(strokeWidth: 3)),
+                          const SizedBox(width: 16),
+                          const Text('Reconnecting…'),
+                          const SizedBox(width: 12),
+                          TextButton(onPressed: _leave, child: const Text('Leave')),
+                        ]),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+final _barKeys = [
+  barKey('Esc', 'escape'),
+  barKey('Tab', 'tab'),
+  barKey('←', 'left', repeats: true),
+  barKey('↑', 'up', repeats: true),
+  barKey('↓', 'down', repeats: true),
+  barKey('→', 'right', repeats: true),
+  barKey('Del', 'delete', repeats: true),
+  barKey('Home', 'home'),
+  barKey('End', 'end'),
+  barKey('PgUp', 'page_up', repeats: true),
+  barKey('PgDn', 'page_down', repeats: true),
+  for (var i = 1; i <= 12; i++) barKey('F$i', {'f': i}),
+];
+
+class _Signal extends ChangeNotifier {
+  void now() => notifyListeners();
+}
+
+/// Everything that is not needed all the time.
+class _MoreSheet extends StatelessWidget {
+  const _MoreSheet({required this.conn, required this.actions});
+  final AgentConnection conn;
+
+  /// Icon, label, what the computer must be able to do, action.
+  final List<(IconData, String, String?, VoidCallback)> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+        child: Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            for (final (icon, label, feature, action) in actions)
+              if (feature == null || conn.has(feature))
+                SizedBox(
+                  width: 104,
+                  height: 92,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: () => Navigator.of(context).pop(action),
+                    child: ValueListenableBuilder(
+                      valueListenable: conn.watching,
+                      builder: (context, watching, _) {
+                        final on = feature == 'watch' && watching != null;
+                        return Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                          Icon(icon, color: on ? scheme.primary : null),
+                          const SizedBox(height: 8),
+                          Text(
+                            on ? 'Watching. Stop' : label,
+                            textAlign: TextAlign.center,
+                            maxLines: 2,
+                            style: Theme.of(context).textTheme.labelMedium,
+                          ),
+                        ]);
+                      },
+                    ),
+                  ),
+                ),
+          ],
         ),
       ),
     );
@@ -801,22 +1073,32 @@ class _PausedCover extends StatelessWidget {
 }
 
 class _DesktopPainter extends CustomPainter {
-  _DesktopPainter(this.image, this.rect, this.cursor);
-  final ui.Image? image;
-  final Rect rect;
-  final Offset cursor;
+  _DesktopPainter(this.state, {required super.repaint});
+  final _RemoteScreenState state;
+
+  static final _smooth = Paint()..filterQuality = FilterQuality.medium;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final img = image;
-    if (img == null) return;
-    paintImage(
-      canvas: canvas,
-      rect: rect,
-      image: img,
-      fit: BoxFit.fill,
-      filterQuality: FilterQuality.medium,
-    );
+    final view = state._composer.image;
+    final rect = state._geo.rect, cursor = state._cursor;
+    if (view == null) return;
+    canvas.clipRect(Offset.zero & size);
+    canvas.drawImageRect(view, Rect.fromLTWH(0, 0, view.width.toDouble(), view.height.toDouble()), rect, _smooth);
+    final (detail, part) = (state._composer.detail, state._composer.region);
+    if (detail != null && part != null) {
+      canvas.drawImageRect(
+        detail,
+        Rect.fromLTWH(0, 0, detail.width.toDouble(), detail.height.toDouble()),
+        Rect.fromLTWH(
+          rect.left + part.left * rect.width,
+          rect.top + part.top * rect.height,
+          part.width * rect.width,
+          part.height * rect.height,
+        ),
+        _smooth,
+      );
+    }
     if (cursor.dx < 0 || cursor.dy < 0 || cursor.dx > 1 || cursor.dy > 1) return;
     final p = Offset(rect.left + cursor.dx * rect.width, rect.top + cursor.dy * rect.height);
     const s = 1.1;
@@ -840,19 +1122,19 @@ class _DesktopPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DesktopPainter old) =>
-      old.image != image || old.rect != rect || old.cursor != cursor;
+  bool shouldRepaint(_DesktopPainter old) => true;
 }
 
 class _StatsChip extends StatelessWidget {
-  const _StatsChip({required this.fps, required this.conn});
-  final int fps;
+  const _StatsChip({required this.name, required this.fps, required this.conn});
+  final String name;
+  final ValueListenable<int> fps;
   final AgentConnection conn;
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([conn.latencyMs, conn.traffic]),
+      listenable: Listenable.merge([conn.latencyMs, conn.traffic, fps, conn.watching]),
       builder: (context, _) {
         final ms = conn.latencyMs.value;
         final t = conn.traffic.value;
@@ -875,9 +1157,10 @@ class _StatsChip extends StatelessWidget {
               const SizedBox(width: 6),
               Text(
                 [
-                  '${conn.device.name} · ${ms ?? '–'} ms · $fps fps',
+                  '$name · ${ms ?? '–'} ms · ${fps.value} fps',
                   if (t != null)
                     '↓ ${formatBytes(t.downloaded)}  ↑ ${formatBytes(t.uploaded)}  ·  ${formatBytes(t.bytesPerHour)}/hour',
+                  if (conn.watching.value != null) 'Watching: you get a message when it stops',
                 ].join('\n'),
                 style: const TextStyle(color: Colors.white, fontSize: 12, height: 1.35),
               ),
@@ -898,13 +1181,10 @@ class _Toolbar extends StatelessWidget {
     required this.sound,
     required this.onSound,
     required this.onView,
-    required this.onPause,
     required this.mode,
-    required this.keyboardOpen,
     required this.onKeyboard,
     required this.onMode,
-    required this.onKeys,
-    required this.onDisplay,
+    required this.onMore,
     required this.onHide,
     required this.onClose,
   });
@@ -914,10 +1194,9 @@ class _Toolbar extends StatelessWidget {
   final VoidCallback onMic;
   final DesktopAudioPlayer sound;
   final VoidCallback onSound;
-  final VoidCallback onView, onPause;
+  final VoidCallback onView;
   final ControlMode mode;
-  final bool keyboardOpen;
-  final VoidCallback onKeyboard, onMode, onKeys, onDisplay, onHide, onClose;
+  final VoidCallback onKeyboard, onMode, onMore, onHide, onClose;
 
   @override
   Widget build(BuildContext context) {
@@ -926,6 +1205,7 @@ class _Toolbar extends StatelessWidget {
           tooltip: tip,
           onPressed: onTap,
           isSelected: active,
+          visualDensity: const VisualDensity(horizontal: -2),
           icon: Icon(icon),
           color: active ? scheme.primary : scheme.onSurface,
         );
@@ -939,8 +1219,7 @@ class _Toolbar extends StatelessWidget {
         child: SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            // What saves the most data comes first: it must be visible on every phone.
-            btn(Icons.pause, 'Pause to save data', onPause),
+            btn(Icons.close, 'Disconnect', onClose),
             ValueListenableBuilder(
               valueListenable: conn.activeWindow,
               builder: (context, window, _) => btn(
@@ -950,13 +1229,13 @@ class _Toolbar extends StatelessWidget {
                 active: window != null,
               ),
             ),
-            btn(Icons.keyboard_outlined, 'Keyboard', onKeyboard, active: keyboardOpen),
+            btn(Icons.keyboard_outlined, 'Keyboard', onKeyboard),
             btn(
               mode == ControlMode.touch ? Icons.touch_app_outlined : Icons.mouse_outlined,
               mode == ControlMode.touch ? 'Touch mode' : 'Trackpad mode',
               onMode,
             ),
-            btn(Icons.keyboard_command_key, 'Special keys', onKeys),
+            _MicButton(mic: mic, onTap: onMic),
             ValueListenableBuilder(
               valueListenable: sound.active,
               builder: (context, on, _) => btn(
@@ -966,10 +1245,8 @@ class _Toolbar extends StatelessWidget {
                 active: on,
               ),
             ),
-            _MicButton(mic: mic, onTap: onMic),
-            btn(Icons.tune, 'Quality and data', onDisplay),
-            btn(Icons.keyboard_arrow_down, 'Hide', onHide),
-            btn(Icons.close, 'Disconnect', onClose),
+            btn(Icons.apps, 'More', onMore),
+            btn(Icons.keyboard_arrow_down, 'Hide buttons', onHide),
           ]),
         ),
       ),
@@ -1037,7 +1314,7 @@ class _DisplaySheetState extends State<_DisplaySheet> {
             selected: {chosen},
             showSelectedIcon: false,
             onSelectionChanged: (s) {
-              setState(() => QualityChoice.set(s.first, internet: internet));
+              setState(() => Prefs.setQuality(s.first, internet: internet));
               applyQuality(conn);
             },
           ),

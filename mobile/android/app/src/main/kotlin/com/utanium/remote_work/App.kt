@@ -13,10 +13,13 @@ import io.flutter.embedding.engine.dart.DartExecutor
 class App : Application() {
     lateinit var engine: FlutterEngine
         private set
+    lateinit var files: PhoneFiles
+        private set
 
     override fun onCreate() {
         super.onCreate()
         engine = FlutterEngine(this)
+        files = PhoneFiles(this, engine.dartExecutor.binaryMessenger)
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
     }
 }

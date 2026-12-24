@@ -2,6 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -44,7 +45,7 @@ class FakeComputer {
         sessions.add((ws, messages));
         ws.add(jsonEncode({
           't': 'auth_ok',
-          'device': {'device_id': 'pc', 'name': 'Desk', 'os': 'linux'},
+          'device': {'device_id': 'pc', 'name': 'Desk', 'os': 'linux', 'features': features},
         }));
         ws.add(jsonEncode({
           't': 'monitors',
@@ -62,6 +63,9 @@ class FakeComputer {
   final sessions = <(WebSocket, List<Map<String, dynamic>>)>[];
   int offline = 0; // refuse this many connections
   bool forgotten = false;
+
+  /// None = an old version.
+  List<String> features = const [];
 
   Future<AgentConnection> connect() =>
       AgentConnection.auth(lanEndpoint('127.0.0.1', _server.port), deviceId: 'pc', token: 't');
@@ -90,10 +94,10 @@ void main() {
     };
   }
 
-  Future<(FakeComputer, AgentConnection)> open(WidgetTester tester) async {
+  Future<(FakeComputer, AgentConnection)> open(WidgetTester tester, {List<String> features = const []}) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
-    final pc = FakeComputer(server);
+    final pc = FakeComputer(server)..features = features;
     final first = await pc.connect();
     await tester.pumpWidget(MaterialApp(
       home: Builder(
@@ -127,7 +131,11 @@ void main() {
     expect(sent(0, 'select_window').single['id'], 7);
     await until(() => find.text('main.dart').evaluate().isEmpty, 'the list to close');
 
-    await tester.tap(find.byTooltip('Pause to save data'));
+    await tester.tap(find.byTooltip('More'));
+    await until(() => find.text('Pause').hitTestable().evaluate().isNotEmpty, 'the menu');
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Terminal'), findsNothing, reason: 'this computer has an old version');
+    await tester.tap(find.text('Pause'));
     await until(() => sent(0, 'set_streaming').isNotEmpty, 'the pause');
     expect(sent(0, 'set_streaming').single['video'], isFalse);
     expect(sent(0, 'desktop_audio_stop'), isNotEmpty, reason: 'sound costs data too');
@@ -147,6 +155,58 @@ void main() {
     // Closed on the computer.
     pc.sessions[1].$1.add(jsonEncode({'t': 'window_closed'}));
     await until(() => find.textContaining('window was closed').evaluate().isNotEmpty, 'the notice');
+    await tester.tap(find.byTooltip('Disconnect'));
+    await until(() => find.byType(RemoteScreen).evaluate().isEmpty, 'the screen to close');
+  });
+
+  testWidgets('zooming in asks for that part in detail', (tester) async {
+    final until = prepare(tester);
+    final (pc, _) = await open(tester, features: ['region', 'clipboard']);
+    List<Map<String, dynamic>> sent(String t) => pc.sessions[0].$2.where((m) => m['t'] == t).toList();
+    await until(() => sent('set_quality').isNotEmpty, 'the video to start');
+
+    // A picture of 640x360.
+    final whole = await tester.runAsync(() async {
+      final r = ui.PictureRecorder();
+      ui.Canvas(r).drawColor(const ui.Color(0xFF336699), ui.BlendMode.src);
+      final image = await r.endRecording().toImage(640, 360);
+      return (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+    });
+    Uint8List frame(int id) => Uint8List.fromList([
+          ...(ByteData(13)..setUint8(0, 1)..setUint32(1, id, Endian.little)..setFloat32(5, -1, Endian.little)) //
+              .buffer.asUint8List(),
+          ...whole!,
+        ]);
+    pc.sessions[0].$1.add(frame(1));
+    await until(() => sent('frame_ack').isNotEmpty, 'the picture');
+    expect(sent('set_region'), isEmpty);
+
+    // Two fingers around the middle move apart.
+    final center = tester.getCenter(find.byType(RemoteScreen));
+    final a = await tester.startGesture(center - const Offset(40, 0), pointer: 1);
+    final b = await tester.startGesture(center + const Offset(40, 0), pointer: 2);
+    for (var i = 0; i < 12; i++) {
+      await a.moveBy(const Offset(-10, 0));
+      await b.moveBy(const Offset(10, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await a.up();
+    await b.up();
+    await until(() => sent('set_region').isNotEmpty, 'the part that is visible');
+    final r = sent('set_region').last['region'] as Map<String, dynamic>;
+    expect(r['w'], inExclusiveRange(0.1, 0.7));
+    expect((r['x'] as num) + (r['w'] as num) / 2, closeTo(0.5, 0.06));
+    expect(sent('input').where((m) => (m['event'] as Map)['t'] != 'mouse_move'), isEmpty, reason: 'zooming is no click');
+
+    // A click lands where the finger is in the picture that is shown.
+    await tester.tapAt(center);
+    await until(() => sent('input').any((m) => (m['event'] as Map)['t'] == 'mouse_button'), 'a click');
+    final move = sent('input').firstWhere((m) => (m['event'] as Map)['t'] == 'mouse_move')['event'] as Map;
+    expect(move['x'], closeTo(0.5, 0.06));
+    expect(move['y'], closeTo(0.5, 0.06));
+
+    await tester.tap(find.byTooltip('Show everything'));
+    await until(() => sent('set_region').last['region'] == null, 'everything again');
     await tester.tap(find.byTooltip('Disconnect'));
     await until(() => find.byType(RemoteScreen).evaluate().isEmpty, 'the screen to close');
   });

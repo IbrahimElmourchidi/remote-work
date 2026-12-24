@@ -2,16 +2,19 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 /// Pairing details encoded in the agent's QR code:
-/// `remotework://pair?host=…&port=…&pin=…&id=…&key=…&public=…`
-/// (`key` and `public` are missing with older agents).
+/// `remotework://pair?host=…&port=…&pin=…&id=…&key=…&tls=…&public=…`
+/// (`key`, `tls` and `public` are missing with older agents).
 class PairingCode {
-  const PairingCode({required this.host, required this.port, required this.pin, this.key, this.publicHost});
+  const PairingCode({required this.host, required this.port, required this.pin, this.key, this.tls, this.publicHost});
   final String host;
   final int port;
   final String pin;
 
   /// One-time secret, accepted over the internet too.
   final String? key;
+
+  /// Fingerprint of the computer's certificate.
+  final String? tls;
   final String? publicHost;
 
   static PairingCode? tryParse(String? raw) {
@@ -22,7 +25,7 @@ class PairingCode {
     final host = q['host'], pin = q['pin'];
     final port = int.tryParse(q['port'] ?? '');
     if (host == null || pin == null || port == null) return null;
-    return PairingCode(host: host, port: port, pin: pin, key: q['key'], publicHost: q['public']);
+    return PairingCode(host: host, port: port, pin: pin, key: q['key'], tls: q['tls'], publicHost: q['public']);
   }
 }
 

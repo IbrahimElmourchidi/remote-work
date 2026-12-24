@@ -56,6 +56,13 @@ class DeviceStore extends ChangeNotifier {
     await _persist();
   }
 
+  /// Saves what the computer tells about itself, if that is news.
+  Future<void> learn(SavedDevice device, DeviceInfo info) async {
+    final before = jsonEncode(device.toJson());
+    device.learn(info);
+    if (jsonEncode(device.toJson()) != before) await _persist();
+  }
+
   Future<void> _persist() async {
     _sort();
     await _storage.write(

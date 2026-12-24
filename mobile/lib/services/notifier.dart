@@ -1,25 +1,69 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:ui';
 
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
-import '../models/device.dart';
-import 'agent_connection.dart';
+import 'message_hub.dart';
+
+/// What was done with a notification.
+typedef Tapped = ({String deviceId, int? message, String? action});
+
+const _answersPort = 'remote_work_answers';
+
+/// Buttons are handled in an isolate of their own; the connections live in the
+/// main one, which may be just starting up.
+@pragma('vm:entry-point')
+Future<void> _onBackgroundAction(NotificationResponse r) async {
+  for (var i = 0; i < 100; i++) {
+    final port = IsolateNameServer.lookupPortByName(_answersPort);
+    if (port != null) {
+      port.send([r.payload, r.actionId, r.input]);
+      return;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+  }
+}
 
 /// Shows messages from computers in the phone's notification shade.
 class Notifier {
   static final _plugin = FlutterLocalNotificationsPlugin();
 
-  /// Called with a device id when a notification is tapped.
-  static void Function(String deviceId)? onTap;
+  /// Called when a notification, or a button that opens the app, is tapped.
+  static void Function(Tapped tapped)? onTap;
 
-  /// Device id of the notification that opened the app's window, if any.
-  static Future<String?> launchDeviceId() async {
+  /// Called when a question is answered in the notification.
+  static void Function(String deviceId, int message, String text)? onAnswer;
+
+  /// The notification that opened the app's window, if any.
+  static Future<Tapped?> launchedBy() async {
     final launch = await _plugin.getNotificationAppLaunchDetails();
-    return launch?.didNotificationLaunchApp == true ? launch!.notificationResponse?.payload : null;
+    return launch?.didNotificationLaunchApp == true ? _tapped(launch!.notificationResponse) : null;
+  }
+
+  static Tapped? _tapped(NotificationResponse? r) {
+    try {
+      final p = jsonDecode(r?.payload ?? '') as Map<String, dynamic>;
+      return (deviceId: p['d'] as String, message: p['id'] as int?, action: r!.actionId);
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<void> init() async {
+    final answers = ReceivePort();
+    IsolateNameServer.removePortNameMapping(_answersPort);
+    IsolateNameServer.registerPortWithName(answers.sendPort, _answersPort);
+    answers.listen((m) {
+      final [payload as String?, action as String?, input as String?] = m as List;
+      final p = jsonDecode(payload ?? '{}') as Map<String, dynamic>;
+      final options = (p['options'] as List? ?? const []).cast<String>();
+      final i = int.tryParse(action ?? '');
+      final text = input ?? (i != null && i < options.length ? options[i] : null);
+      if (text != null) onAnswer?.call(p['d'] as String, p['id'] as int, text);
+    });
     await _plugin.initialize(
       settings: const InitializationSettings(
         android: AndroidInitializationSettings('@mipmap/ic_launcher'),
@@ -30,9 +74,9 @@ class Notifier {
         ),
       ),
       onDidReceiveNotificationResponse: (r) {
-        final id = r.payload;
-        if (id != null && id.isNotEmpty) onTap?.call(id);
+        if (_tapped(r) case final t?) onTap?.call(t);
       },
+      onDidReceiveBackgroundNotificationResponse: _onBackgroundAction,
     );
   }
 
@@ -48,31 +92,77 @@ class Notifier {
     }
   }
 
-  static Future<void> show(SavedDevice device, AgentNotification n) async {
-    // Same tag → replaces the previous notification (e.g. a progress update).
-    final id = (n.tag != null ? '${device.id}/${n.tag}'.hashCode : n.id) & 0x7fffffff;
+  /// Same tag → replaces the previous notification (e.g. a progress update).
+  static int _id(HubMessage m) => (m.tag != null ? '${m.deviceId}/${m.tag}'.hashCode : m.id) & 0x7fffffff;
+
+  static Future<void> cancel(HubMessage m) => _plugin.cancel(id: _id(m));
+
+  /// Android shows three buttons at most.
+  static List<AndroidNotificationAction> _buttons(HubMessage m) {
+    final ask = m.ask;
+    if (ask == null) {
+      return [if (m.file != null) const AndroidNotificationAction('download', 'Download', showsUserInterface: true)];
+    }
+    final all = ask.options.length;
+    final fits = all <= (ask.freeText ? 2 : 3);
+    return [
+      for (final (i, o) in ask.options.take(fits ? all : 2).indexed) AndroidNotificationAction('$i', o),
+      if (!fits)
+        const AndroidNotificationAction('more', 'More…', showsUserInterface: true, cancelNotification: false)
+      else if (ask.freeText)
+        const AndroidNotificationAction(
+          'reply',
+          'Answer',
+          inputs: [AndroidNotificationActionInput(label: 'Your answer')],
+          allowGeneratedReplies: true,
+        ),
+    ];
+  }
+
+  static Future<void> show(HubMessage m) async {
+    final picture = m.image == null ? null : FilePathAndroidBitmap(m.image!);
+    final question = m.ask != null;
     await _plugin.show(
-      id: id,
-      title: n.title,
-      body: n.body.isEmpty ? null : n.body,
-      payload: device.id,
+      id: _id(m),
+      title: m.title,
+      body: m.body.isEmpty ? null : m.body,
+      payload: jsonEncode({'d': m.deviceId, 'id': m.id, 'options': ?m.ask?.options}),
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
-          'messages',
-          'Messages from computers',
-          channelDescription: 'Task updates and other messages sent from your computers',
+          question ? 'questions' : 'messages',
+          question ? 'Questions from computers' : 'Messages from computers',
+          channelDescription: question
+              ? 'Programs on your computers that wait for your answer'
+              : 'Task updates and other messages sent from your computers',
           importance: Importance.high,
           priority: Priority.high,
-          subText: device.name,
-          groupKey: 'rw.${device.id}',
-          styleInformation: n.body.isEmpty ? null : BigTextStyleInformation(n.body),
-          when: n.ts,
+          subText: m.deviceName,
+          groupKey: 'rw.${m.deviceId}',
+          largeIcon: picture,
+          styleInformation: picture != null
+              ? BigPictureStyleInformation(picture, hideExpandedLargeIcon: true, summaryText: m.body.isEmpty ? null : m.body)
+              : m.body.isEmpty
+                  ? null
+                  : BigTextStyleInformation(m.body),
+          when: m.ts,
           showWhen: true,
+          actions: _buttons(m),
         ),
-        iOS: DarwinNotificationDetails(subtitle: device.name, threadIdentifier: device.id),
+        iOS: DarwinNotificationDetails(subtitle: m.deviceName, threadIdentifier: m.deviceId),
       ),
     );
   }
+
+  static Future<void> tooLate(HubMessage m) => _plugin.show(
+        id: _id(m),
+        title: 'Your answer came too late',
+        body: '${m.deviceName} no longer waits for it: ${m.title}',
+        payload: jsonEncode({'d': m.deviceId, 'id': m.id}),
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails('messages', 'Messages from computers'),
+          iOS: DarwinNotificationDetails(),
+        ),
+      );
 }
 
 /// Android only: a foreground service (small permanent notification) so the

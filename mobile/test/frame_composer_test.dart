@@ -58,6 +58,65 @@ void main() {
     });
   });
 
+  testWidgets('moves what scrolled before drawing what is new', (tester) async {
+    await tester.runAsync(() async {
+      final c = FrameComposer();
+      await c.apply(Frame(1, await square(64, red), 0, 0));
+      await c.apply(Frame.patch(2, [(x: 0, y: 32, image: await square(16, blue))], 64, 64, 0, 0));
+      // Everything goes 16 up; the blue square with it.
+      await c.apply(const Frame.patch(3, [], 64, 64, 0, 0,
+          moves: [(to: ui.Rect.fromLTWH(0, 0, 64, 48), fromDy: 16)]));
+      expect(await pixel(c.image!, 4, 20), 0x0000FFFF);
+      expect(await pixel(c.image!, 4, 40), 0xFF0000FF);
+      expect(await pixel(c.image!, 40, 20), 0xFF0000FF);
+      c.dispose();
+    });
+  });
+
+  testWidgets('a part in more detail lies over the whole view', (tester) async {
+    await tester.runAsync(() async {
+      const right = ui.Rect.fromLTWH(0.5, 0, 0.5, 1), left = ui.Rect.fromLTWH(0, 0, 0.5, 1);
+      final c = FrameComposer();
+      await c.apply(Frame(1, await square(64, red), 0, 0));
+      await c.apply(Frame(2, await square(32, blue), 0, 0, region: right));
+      expect((c.detail!.width, c.region), (32, right));
+      expect(await pixel(c.image!, 40, 10), 0xFF0000FF, reason: 'the view itself is as before');
+
+      // Changes belong to the detail now.
+      await c.apply(Frame.patch(3, [(x: 0, y: 0, image: await square(16, red))], 32, 32, 0, 0));
+      expect(await pixel(c.detail!, 4, 4), 0xFF0000FF);
+      expect(await pixel(c.detail!, 20, 20), 0x0000FFFF);
+
+      // Looking elsewhere: what was seen on the right stays, coarser.
+      await c.apply(Frame(4, await square(32, blue), 0, 0, region: left));
+      expect(c.region, left);
+      expect(await pixel(c.image!, 56, 40), 0x0000FFFF);
+      expect(await pixel(c.image!, 10, 40), 0xFF0000FF);
+
+      await c.apply(Frame(5, await square(64, red), 0, 0));
+      expect((c.detail, c.region), (null, null));
+      c.dispose();
+    });
+  });
+
+  test('reads the wire format of moves and parts', () {
+    final f32 = ByteData(16)
+      ..setFloat32(0, 0.25, Endian.little)
+      ..setFloat32(4, 0.5, Endian.little)
+      ..setFloat32(8, 0.5, Endian.little)
+      ..setFloat32(12, 0.25, Endian.little);
+    final part = AgentConnection.parseFrame(message(5, [...f32.buffer.asUint8List(), 1, 2]))!;
+    expect(part.region, const ui.Rect.fromLTWH(0.25, 0.5, 0.5, 0.25));
+    expect(part.image, [1, 2]);
+
+    final move = [...u16(8), ...u16(16), ...u16(100), ...u16(50), ...u16(0x10000 - 32)];
+    final f = AgentConnection.parseFrame(message(6, [...u16(1600), ...u16(900), ...u16(1), ...move, ...u16(0)]))!;
+    expect(f.moves.single, (to: const ui.Rect.fromLTWH(8, 16, 100, 50), fromDy: -32));
+    expect(f.width, 1600);
+    expect(f.patches, isEmpty);
+    expect(AgentConnection.parseFrame(message(6, [...u16(1600), ...u16(900), ...u16(2), ...move])), isNull);
+  });
+
   test('reads the wire format', () {
     final full = AgentConnection.parseFrame(message(1, [0xFF, 0xD8]))!;
     expect((full.id, full.cursorX), (7, 0.5));

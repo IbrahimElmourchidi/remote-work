@@ -44,6 +44,7 @@ class KeysSheet extends StatelessWidget {
             key('End', 'end'),
             key('PgUp', 'page_up'),
             key('PgDn', 'page_down'),
+            if (conn.has('media_keys')) key('Print Screen', 'print_screen'),
           ]),
           section('Arrows', [
             key('←', 'left'),
@@ -55,6 +56,8 @@ class KeysSheet extends StatelessWidget {
             key('Copy', {'char': 'c'}, ['ctrl']),
             key('Paste', {'char': 'v'}, ['ctrl']),
             key('Cut', {'char': 'x'}, ['ctrl']),
+            key('Terminal copy', {'char': 'c'}, ['ctrl', 'shift']),
+            key('Terminal paste', {'char': 'v'}, ['ctrl', 'shift']),
             key('Undo', {'char': 'z'}, ['ctrl']),
             key('Select all', {'char': 'a'}, ['ctrl']),
             key('Save', {'char': 's'}, ['ctrl']),
@@ -63,6 +66,15 @@ class KeysSheet extends StatelessWidget {
             key('Close tab', {'char': 'w'}, ['ctrl']),
             key('Alt+F4', {'f': 4}, ['alt']),
           ]),
+          if (conn.has('media_keys'))
+            section('Music and video', [
+              key('⏮', 'previous_track'),
+              key('Play / Pause', 'play_pause'),
+              key('⏭', 'next_track'),
+              key('Volume −', 'volume_down'),
+              key('Volume +', 'volume_up'),
+              key('Mute', 'mute'),
+            ]),
           section('Function keys', [
             for (var i = 1; i <= 12; i++) key('F$i', {'f': i}),
           ]),

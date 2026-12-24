@@ -57,12 +57,8 @@ class LanDiscovery extends ChangeNotifier {
     final id = a['id'];
     if (id == null || id.isEmpty) return;
 
-    // Prefer literal IPv4 addresses: `.local` names don't resolve everywhere.
-    final hosts = <String>{
-      ...s.hostAddresses.where(_isIpv4),
-      ...(a['ips'] ?? '').split(',').where(_isIpv4),
-      ...s.hostAddresses.where((h) => !_isIpv4(h)),
-    }.toList();
+    // Prefer literal addresses: `.local` names don't resolve everywhere.
+    final hosts = NearbyAgent.usable([...(a['ips'] ?? '').split(','), ...s.hostAddresses]);
     if (hosts.isEmpty && s.hostname != null) hosts.add(s.hostname!);
     if (hosts.isEmpty) return;
 
@@ -91,11 +87,6 @@ class LanDiscovery extends ChangeNotifier {
     } finally {
       client.close(force: true);
     }
-  }
-
-  static bool _isIpv4(String h) {
-    final ip = InternetAddress.tryParse(h.trim());
-    return ip != null && ip.type == InternetAddressType.IPv4;
   }
 
   Future<void> restart() async {

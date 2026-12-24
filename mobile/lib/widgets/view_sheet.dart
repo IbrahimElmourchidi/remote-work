@@ -5,9 +5,9 @@ import '../services/agent_connection.dart';
 
 /// Choose what to see: one program's window, a screen, or all screens.
 class ViewSheet extends StatefulWidget {
-  const ViewSheet({super.key, required this.conn, required this.onChanged});
+  const ViewSheet({super.key, required this.conn, required this.beforeChange});
   final AgentConnection conn;
-  final VoidCallback onChanged;
+  final VoidCallback beforeChange;
 
   @override
   State<ViewSheet> createState() => _ViewSheetState();
@@ -24,8 +24,8 @@ class _ViewSheetState extends State<ViewSheet> {
   }
 
   void _pick(VoidCallback select) {
+    widget.beforeChange();
     select();
-    widget.onChanged();
     Navigator.of(context).pop();
   }
 

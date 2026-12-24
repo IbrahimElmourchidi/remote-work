@@ -1,27 +1,34 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/computer.dart';
 import '../models/device.dart';
 import 'agent_connection.dart';
 import 'device_store.dart';
 import 'discovery.dart';
 import 'notifier.dart';
+import 'phone_files.dart';
 
 enum LinkState { offline, connecting, listening, unpaired }
 
 /// A received message, kept for the in-app list.
 class HubMessage {
-  const HubMessage({
+  HubMessage({
     required this.deviceId,
     required this.deviceName,
     required this.id,
     required this.title,
     required this.body,
     required this.ts,
+    this.tag,
+    this.ask,
+    this.image,
+    this.file,
   });
 
   final String deviceId;
@@ -30,9 +37,32 @@ class HubMessage {
   final String title;
   final String body;
   final int ts;
+  final String? tag;
 
-  Map<String, dynamic> toJson() =>
-      {'d': deviceId, 'n': deviceName, 'id': id, 't': title, 'b': body, 'ts': ts};
+  /// Changes when it is answered, here or elsewhere.
+  Ask? ask;
+
+  /// Path of a picture on this phone. The system may have deleted it.
+  final String? image;
+
+  /// On the computer.
+  final RemoteFile? file;
+
+  /// Waits for an answer.
+  bool get open => ask != null && !ask!.closed;
+
+  Map<String, dynamic> toJson() => {
+        'd': deviceId,
+        'n': deviceName,
+        'id': id,
+        't': title,
+        'b': body,
+        'ts': ts,
+        'tag': ?tag,
+        'ask': ?ask?.toJson(),
+        'image': ?image,
+        'file': ?file?.toJson(),
+      };
 
   factory HubMessage.fromJson(Map<String, dynamic> j) => HubMessage(
         deviceId: j['d'] as String,
@@ -41,6 +71,10 @@ class HubMessage {
         title: j['t'] as String? ?? '',
         body: j['b'] as String? ?? '',
         ts: j['ts'] as int? ?? 0,
+        tag: j['tag'] as String?,
+        ask: Ask.fromJson(j['ask'] as Map<String, dynamic>?),
+        image: j['image'] as String?,
+        file: RemoteFile.fromJson(j['file'] as Map<String, dynamic>?),
       );
 }
 
@@ -72,7 +106,14 @@ class MessageHub extends ChangeNotifier {
       if (raw != null) {
         _messages.addAll((jsonDecode(raw) as List).map((e) => HubMessage.fromJson(e as Map<String, dynamic>)));
       }
+      _answers.addAll((jsonDecode(_prefs.getString('answers') ?? '{}') as Map).cast<String, String>());
     } catch (_) {}
+    try {
+      _pictures = await PhoneFiles.cache('messages');
+    } catch (_) {} // messages then come without pictures
+    Notifier.onAnswer = (deviceId, id, text) {
+      if (byId(deviceId, id) case final m?) answer(m, text);
+    };
     store.addListener(_sync);
     discovery.addListener(_onDiscovery);
     _sync();
@@ -91,9 +132,94 @@ class MessageHub extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> clearMessages() async {
-    _messages.clear();
-    await _prefs.remove('messages');
+  /// Questions that still wait stay.
+  void clearMessages() {
+    for (final m in _messages) {
+      if (!m.open) _forgetPicture(m);
+    }
+    _messages.removeWhere((m) => !m.open);
+    _save();
+  }
+
+  void remove(HubMessage m) {
+    _forgetPicture(m);
+    _messages.remove(m);
+    Notifier.cancel(m);
+    _save();
+  }
+
+  HubMessage? byId(String deviceId, int id) {
+    for (final m in _messages) {
+      if (m.id == id && m.deviceId == deviceId) return m;
+    }
+    return null;
+  }
+
+  // ---- answers
+
+  /// Given here, but not confirmed by the computer: kept until it is reached.
+  final Map<String, String> _answers = {};
+
+  /// The answer that is on its way to the computer.
+  String? pendingAnswer(HubMessage m) => _answers['${m.deviceId}/${m.id}'];
+
+  void answer(HubMessage m, String text) {
+    if (!m.open || text.trim().isEmpty) return;
+    _answers['${m.deviceId}/${m.id}'] = text.trim();
+    Notifier.cancel(m);
+    final link = _links[m.deviceId];
+    if (link?._conn case final conn?) {
+      conn.answer(m.id, text.trim());
+    } else {
+      link?.retryNow();
+    }
+    _save();
+  }
+
+  void _onAnswered(String deviceId, int id, String? answer) {
+    final mine = _answers.remove('$deviceId/$id');
+    final m = byId(deviceId, id);
+    if (m == null || !m.open) return;
+    m.ask = m.ask!.close(answer);
+    Notifier.cancel(m);
+    if (mine != null && answer == null) Notifier.tooLate(m);
+    _save();
+  }
+
+  /// Right after connecting: which questions still wait.
+  void _onOpenQuestions(AgentConnection conn, String deviceId, Set<int> open) {
+    for (final m in _messages.where((m) => m.deviceId == deviceId && m.open).toList()) {
+      final mine = pendingAnswer(m);
+      if (!open.contains(m.id)) {
+        _onAnswered(deviceId, m.id, null);
+      } else if (mine != null) {
+        conn.answer(m.id, mine);
+      }
+    }
+  }
+
+  // ---- storage
+
+  Directory? _pictures;
+
+  String? _keepPicture(SavedDevice d, AgentNotification n) {
+    if (n.image == null || _pictures == null) return null;
+    try {
+      final file = File('${_pictures!.path}/${d.id}-${n.id}.jpg')..writeAsBytesSync(base64Decode(n.image!));
+      return file.path;
+    } catch (e) {
+      debugPrint('picture of a message: $e');
+      return null;
+    }
+  }
+
+  void _forgetPicture(HubMessage m) {
+    if (m.image case final path?) File(path).delete().ignore();
+  }
+
+  void _save() {
+    _prefs.setString('messages', jsonEncode(_messages.map((m) => m.toJson()).toList()));
+    _prefs.setString('answers', jsonEncode(_answers));
     notifyListeners();
   }
 
@@ -134,14 +260,27 @@ class MessageHub extends ChangeNotifier {
   void _onMessage(SavedDevice d, AgentNotification n) {
     if (n.id <= _lastId(d.id)) return; // already shown (replayed after reconnect)
     _prefs.setInt('last_msg_${d.id}', n.id);
-    _messages.insert(
-      0,
-      HubMessage(deviceId: d.id, deviceName: d.name, id: n.id, title: n.title, body: n.body, ts: n.ts),
+    final m = HubMessage(
+      deviceId: d.id,
+      deviceName: d.name,
+      id: n.id,
+      title: n.title,
+      body: n.body,
+      ts: n.ts,
+      tag: n.tag,
+      ask: n.ask,
+      image: _keepPicture(d, n),
+      file: n.file,
     );
-    if (_messages.length > _maxMessages) _messages.removeRange(_maxMessages, _messages.length);
-    _prefs.setString('messages', jsonEncode(_messages.map((m) => m.toJson()).toList()));
-    Notifier.show(d, n);
-    notifyListeners();
+    // A progress update replaces the one before.
+    if (n.tag != null) _messages.removeWhere((o) => o.deviceId == d.id && o.tag == n.tag && !o.open);
+    _messages.insert(0, m);
+    while (_messages.length > _maxMessages) {
+      _forgetPicture(_messages.removeLast());
+    }
+    // A question that was over before the phone could show it is no news.
+    if (m.ask == null || m.open) Notifier.show(m);
+    _save();
   }
 
   void _linkChanged() {
@@ -193,7 +332,7 @@ class _Link {
   LinkState state = LinkState.offline;
 
   AgentConnection? _conn;
-  StreamSubscription<AgentNotification>? _sub;
+  final _subs = <StreamSubscription<void>>[];
   Timer? _retry;
   int _attempt = 0;
   bool _stopped = false;
@@ -228,6 +367,7 @@ class _Link {
           endpoint,
           deviceId: device.id,
           token: device.token,
+          tls: device.tls,
           afterNotification: hub._lastId(device.id),
           lanTimeout: device.lanTimeout(nearby),
         );
@@ -255,12 +395,17 @@ class _Link {
 
     _attempt = 0;
     _conn = conn;
-    _sub = conn.notifications.listen((n) => hub._onMessage(device, n));
+    final c = conn;
+    _subs.addAll([
+      c.notifications.listen((n) => hub._onMessage(device, n)),
+      c.answered.listen((a) => hub._onAnswered(device.id, a.$1, a.$2)),
+      c.openQuestions.listen((open) => hub._onOpenQuestions(c, device.id, open)),
+    ]);
     conn.onPublicHost = (h) => hub.store.setPublicHost(device, h);
-    hub.store.setPublicHost(device, conn.device.publicHost);
+    hub.store.learn(device, conn.device);
     _set(LinkState.listening);
     conn.closed.then((_) {
-      _sub?.cancel();
+      _cancelSubs();
       _conn = null;
       if (_stopped) return;
       _set(LinkState.offline);
@@ -276,7 +421,14 @@ class _Link {
   void stop() {
     _stopped = true;
     _retry?.cancel();
-    _sub?.cancel();
+    _cancelSubs();
     _conn?.close();
+  }
+
+  void _cancelSubs() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs.clear();
   }
 }

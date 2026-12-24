@@ -4,37 +4,50 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/computer.dart';
 import '../models/device.dart';
 import '../services/agent_connection.dart';
+import '../services/computers.dart';
 import '../services/device_store.dart';
 import '../services/discovery.dart';
 import '../services/message_hub.dart';
 import '../services/notifier.dart';
+import '../services/phone_files.dart';
+import '../services/transfers.dart';
+import '../widgets/computer_sheet.dart';
+import '../widgets/messages.dart';
+import '../widgets/transfer_tile.dart';
+import 'files_screen.dart';
 import 'remote_screen.dart';
 import 'scan_screen.dart';
+import 'terminal_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.store, required this.discovery, required this.hub});
-  final DeviceStore store;
-  final LanDiscovery discovery;
+  const HomeScreen({super.key, required this.computers, required this.hub, required this.transfers});
+  final Computers computers;
   final MessageHub hub;
+  final Transfers transfers;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  DeviceStore get store => widget.store;
-  LanDiscovery get discovery => widget.discovery;
+  Computers get computers => widget.computers;
+  DeviceStore get store => computers.store;
+  LanDiscovery get discovery => computers.discovery;
   MessageHub get hub => widget.hub;
-  bool _inRemote = false;
+  Transfers get transfers => widget.transfers;
+
+  /// Something of a computer is open, or about to.
+  bool _inside = false;
 
   @override
   void initState() {
     super.initState();
     discovery.start();
-    // Tapping a message opens that computer.
-    Notifier.onTap = _openFromNotification;
+    Notifier.onTap = _onNotification;
+    PhoneFiles.shared.addListener(_onShared);
     _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
     _onLifecycle(WidgetsBinding.instance.lifecycleState);
   }
@@ -42,6 +55,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _lifecycle.dispose();
+    PhoneFiles.shared.removeListener(_onShared);
     super.dispose();
   }
 
@@ -57,14 +71,121 @@ class _HomeScreenState extends State<HomeScreen> {
     hub.retryNow();
     if (!_newWindow) return;
     _newWindow = false;
-    final id = await Notifier.launchDeviceId();
+    final tapped = await Notifier.launchedBy();
     await Notifier.requestPermission();
-    if (id != null) _openFromNotification(id);
+    if (tapped != null) _onNotification(tapped);
+    _onShared();
   }
 
-  void _openFromNotification(String deviceId) {
-    final d = store.byId(deviceId);
-    if (d != null && !_inRemote && mounted) _connectSaved(d);
+  /// A message that only tells something opens its computer; the others are
+  /// shown first.
+  void _onNotification(Tapped t) {
+    final d = store.byId(t.deviceId);
+    if (d == null || !mounted) return;
+    final m = t.message == null ? null : hub.byId(d.id, t.message!);
+    if (m?.file != null && t.action == 'download') {
+      _download(m!);
+    } else if (m != null && (m.ask != null || m.image != null || m.file != null || _inside)) {
+      _showMessage(m);
+    } else {
+      _open(d, GoTo.screen);
+    }
+  }
+
+  // ------------------------------------------------------------- messages, files
+
+  void _download(HubMessage m) {
+    final d = store.byId(m.deviceId);
+    if (d == null || m.file == null) return;
+    transfers.download(d, m.file!);
+    _toast('Downloading ${m.file!.name}…');
+  }
+
+  Future<void> _showMessage(HubMessage m) async {
+    final d = store.byId(m.deviceId);
+    final next = await MessageSheet.show(
+      context,
+      hub: hub,
+      message: m,
+      onDownload: () => _download(m),
+      canTerminal: d?.features.contains('terminal') ?? false,
+    );
+    if (next != null && d != null) _open(d, next);
+  }
+
+  bool _asking = false;
+
+  /// "Send to computer" was chosen in another app.
+  Future<void> _onShared() async {
+    final shared = PhoneFiles.shared.value;
+    // Before there is a window nobody can choose.
+    if (shared == null || _asking || _newWindow || !mounted) return;
+    _asking = true;
+    PhoneFiles.shared.value = null;
+    try {
+      final able = store.devices.where((d) => d.features.contains('files')).toList();
+      if (able.isEmpty) {
+        return _toast(store.devices.isEmpty
+            ? 'Add a computer first.'
+            : 'None of your computers can receive files yet. Update Remote Work there and connect once.');
+      }
+      final what = shared.files.isEmpty
+          ? 'the text'
+          : shared.files.length == 1
+              ? shared.files.single.name
+              : '${shared.files.length} files';
+      final d = await showModalBottomSheet<SavedDevice>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        builder: (ctx) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            ListTile(
+              title: Text('Send $what to', maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: Text(shared.files.isEmpty
+                  ? 'It is put on the clipboard: paste it there.'
+                  : 'It arrives in Downloads.'),
+            ),
+            for (final d in able)
+              ListTile(
+                leading: Icon(_osIcon(d.os)),
+                title: Text(d.name),
+                onTap: () => Navigator.pop(ctx, d),
+              ),
+          ]),
+        ),
+      );
+      if (d == null) {
+        for (final f in shared.files) {
+          PhoneFiles.discard(f);
+        }
+        return;
+      }
+      if (shared.text case final text? when shared.files.isEmpty) {
+        await _sendText(d, text);
+      } else {
+        for (final f in shared.files) {
+          transfers.upload(d, f);
+        }
+      }
+    } finally {
+      _asking = false;
+      _onShared(); // more may have come
+    }
+  }
+
+  Future<void> _sendText(SavedDevice d, String text) async {
+    final conn = await _withProgress('Sending to ${d.name}…', () => computers.connect(d, tools: true));
+    if (conn == null) return;
+    final said = Future.any([
+      conn.clipboard.first.then((_) => 'Copied. Paste it on ${d.name}.'),
+      conn.errors.first,
+    ]);
+    conn.setClipboard(text);
+    final result = await said.timeout(const Duration(seconds: 6), onTimeout: () => '${d.name} did not answer.')
+        .catchError((_) => 'The connection was lost.');
+    conn.close();
+    if (mounted) _toast(result);
   }
 
   // ------------------------------------------------------------- connecting
@@ -99,81 +220,75 @@ class _HomeScreenState extends State<HomeScreen> {
   void _toast(String msg) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
 
-  Future<void> _openRemote(AgentConnection conn, SavedDevice d) async {
-    _inRemote = true;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => RemoteScreen(conn: conn, reconnect: () => _connect(d))),
-    );
-    _inRemote = false;
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  /// Opens something of a computer, and whatever the user goes on to from there.
+  Future<void> _open(SavedDevice d, GoTo to, {AgentConnection? conn}) async {
+    if (_inside) return;
+    _inside = true;
+    try {
+      GoTo? next = to;
+      while (next != null && mounted) {
+        next = await switch (next) {
+          GoTo.screen => _openScreen(d, conn),
+          GoTo.terminal => _push(TerminalScreen(
+              device: d,
+              connect: () => computers.connect(d, tools: true),
+              transfers: transfers,
+            )),
+          GoTo.files => _push(FilesScreen(device: d, computers: computers, transfers: transfers)),
+          GoTo.power => _openSheet(ComputerSheet(device: d, computers: computers)),
+        };
+        conn = null;
+      }
+    } finally {
+      _inside = false;
+    }
   }
 
-  Future<void> _connectSaved(SavedDevice d) async {
+  Future<GoTo?> _push(Widget screen) => Navigator.of(context).push(MaterialPageRoute<GoTo>(builder: (_) => screen));
+
+  Future<GoTo?> _openSheet(Widget sheet) => showModalBottomSheet<GoTo>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (_) => sheet,
+      );
+
+  Future<GoTo?> _openScreen(SavedDevice d, AgentConnection? conn) async {
     AgentAuthException? authError;
-    final conn = await _withProgress('Connecting to ${d.name}…', () async {
+    conn ??= await _withProgress('Connecting to ${d.name}…', () async {
       try {
-        return await _connect(d);
+        return await computers.connect(d);
       } on AgentAuthException catch (e) {
         authError = e;
         rethrow;
       }
     });
-
-    if (conn == null) {
-      if (authError?.unknownToken == true && mounted) {
-        final again = await _confirm('Pair again?',
-            '${d.name} does not recognize this phone anymore. Enter the PIN shown on the computer to pair again.');
-        if (again) {
-          final e = d.endpoints(discovery.byId(d.id)).first;
-          _pairManually(host: e.host, port: e.port);
-        }
-      }
-      return;
+    if (!mounted) {
+      conn?.close();
+      return null;
     }
-    if (mounted) await _openRemote(conn, d);
+    if (conn == null) {
+      if (authError?.unknownToken ?? false) _pairAgain(d);
+      return null;
+    }
+    final next = await _push(RemoteScreen(conn: conn, name: d.name, reconnect: () => computers.connect(d)));
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    return next;
   }
 
-  /// Opens a session with a saved computer, wherever it can be reached, and
-  /// remembers what worked.
-  Future<AgentConnection> _connect(SavedDevice d) async {
-    final nearby = discovery.byId(d.id);
-    Object? lastError;
-    for (final endpoint in d.endpoints(nearby)) {
-      final AgentConnection conn;
-      try {
-        conn = await AgentConnection.auth(
-          endpoint,
-          deviceId: d.id,
-          token: d.token,
-          lanTimeout: d.lanTimeout(nearby),
-        );
-      } on AgentAuthException {
-        rethrow;
-      } catch (e) {
-        lastError = e;
-        continue;
-      }
-      if (!endpoint.secure) {
-        d
-          ..host = endpoint.host
-          ..port = endpoint.port;
-      }
-      d
-        ..name = conn.device.name
-        ..os = conn.device.os
-        ..publicHost = conn.device.publicHost
-        ..lastUsed = DateTime.now().millisecondsSinceEpoch;
-      conn.onPublicHost = (h) => store.setPublicHost(d, h);
-      await store.update(d);
-      return conn;
-    }
-    throw lastError ?? AgentUnreachableException('Could not reach ${d.name}.');
+  Future<void> _pairAgain(SavedDevice d) async {
+    final again = await _confirm('Pair again?',
+        '${d.name} does not recognize this phone anymore. Enter the PIN shown on the computer to pair again.');
+    if (!again || !mounted) return;
+    final e = d.endpoints(discovery.byId(d.id)).first;
+    _pairManually(host: e.host, port: e.port);
   }
 
   Future<void> _pair(PairingCode code) async {
     final conn = await _withProgress('Pairing…', () async {
       try {
-        return await AgentConnection.pair(lanEndpoint(code.host, code.port), pin: code.pin, key: code.key);
+        return await AgentConnection.pair(lanEndpoint(code.host, code.port), pin: code.pin, key: code.key, tls: code.tls);
       } on AgentUnreachableException {
         // Phone on mobile data or another Wi-Fi: use the internet address from the QR code.
         if (code.publicHost == null || code.key == null) rethrow;
@@ -181,21 +296,22 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
     if (conn == null) return;
+    final known = store.byId(conn.device.id);
     final device = SavedDevice(
       id: conn.device.id,
-      name: conn.device.name,
+      // The user may have given it another name before.
+      name: known?.name ?? conn.device.name,
       os: conn.device.os,
       host: code.host,
       port: code.port,
       token: conn.newToken!,
-      lastUsed: DateTime.now().millisecondsSinceEpoch,
-      publicHost: conn.device.publicHost,
+      lastUsed: 0,
+      tls: conn.device.tls,
     );
-    conn.onPublicHost = (h) => store.setPublicHost(device, h);
-    await store.upsert(device);
+    await computers.remember(device, conn);
     if (!mounted) return;
-    _toast('${conn.device.name} saved');
-    await _openRemote(conn, device);
+    _toast('${device.name} saved');
+    await _open(device, GoTo.screen, conn: conn);
   }
 
   // ------------------------------------------------------------- dialogs
@@ -246,6 +362,12 @@ class _HomeScreenState extends State<HomeScreen> {
       showDragHandle: true,
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
+          if (d.features.contains('status') || d.macs.isNotEmpty)
+            ListTile(
+              leading: const Icon(Icons.power_settings_new),
+              title: const Text('Status, lock, sleep, wake up…'),
+              onTap: () => Navigator.pop(ctx, 'power'),
+            ),
           ListTile(
             leading: const Icon(Icons.edit_outlined),
             title: const Text('Rename'),
@@ -272,6 +394,8 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (!mounted) return;
     switch (action) {
+      case 'power':
+        _open(d, GoTo.power);
       case 'rename':
         final name = await _prompt('Rename', d.name);
         if (name != null && name.trim().isNotEmpty) {
@@ -321,11 +445,13 @@ class _HomeScreenState extends State<HomeScreen> {
         label: const Text('Add computer'),
       ),
       body: ListenableBuilder(
-        listenable: Listenable.merge([store, discovery, hub]),
+        listenable: Listenable.merge([store, discovery, hub, transfers]),
         builder: (context, _) {
           final saved = store.devices;
           final savedIds = saved.map((d) => d.id).toSet();
           final nearby = discovery.agents.where((a) => !savedIds.contains(a.id)).toList();
+          final questions = hub.messages.where((m) => m.open).toList();
+          final messages = hub.messages.where((m) => !m.open).toList();
 
           return RefreshIndicator(
             onRefresh: discovery.restart,
@@ -350,6 +476,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   hasScrollBody: false,
                   child: _EmptyState(onAdd: _scan),
                 ),
+              if (questions.isNotEmpty) ...[
+                _header(text, 'Waiting for your answer'),
+                SliverList.list(children: [
+                  for (final m in questions)
+                    QuestionCard(key: ValueKey((m.deviceId, m.id)), hub: hub, message: m, onTap: () => _showMessage(m)),
+                ]),
+              ],
               if (saved.isNotEmpty) ...[
                 _header(text, 'My computers'),
                 SliverList.builder(
@@ -371,8 +504,14 @@ class _HomeScreenState extends State<HomeScreen> {
                         _ => where,
                       },
                       online: discovery.byId(d.id) != null || link == LinkState.listening,
-                      onTap: () => _connectSaved(d),
+                      onTap: () => _open(d, GoTo.screen),
                       onMore: () => _deviceMenu(d),
+                      actions: [
+                        if (d.features.contains('terminal')) (Icons.terminal, 'Terminal', () => _open(d, GoTo.terminal)),
+                        if (d.features.contains('files')) (Icons.folder_outlined, 'Files', () => _open(d, GoTo.files)),
+                        if (d.features.contains('system'))
+                          (Icons.power_settings_new, 'Power', () => _open(d, GoTo.power)),
+                      ],
                     );
                   },
                 ),
@@ -393,24 +532,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   },
                 ),
               ],
-              if (hub.messages.isNotEmpty) ...[
-                SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 8, 0),
-                  sliver: SliverToBoxAdapter(
-                    child: Row(children: [
-                      Expanded(
-                        child: Text('Messages',
-                            style: text.titleSmall?.copyWith(color: Theme.of(context).colorScheme.primary)),
-                      ),
-                      TextButton(onPressed: hub.clearMessages, child: const Text('Clear')),
-                    ]),
-                  ),
-                ),
+              if (transfers.all.isNotEmpty) ...[
+                _header(text, 'Files', action: 'Clear', onAction: transfers.clearFinished),
+                SliverToBoxAdapter(child: TransferList(transfers: transfers)),
+              ],
+              if (messages.isNotEmpty) ...[
+                _header(text, 'Messages', action: 'Clear', onAction: hub.clearMessages),
                 SliverList.builder(
-                  itemCount: math.min(hub.messages.length, 30),
-                  itemBuilder: (_, i) => _MessageTile(
-                    message: hub.messages[i],
-                    onTap: () => _openFromNotification(hub.messages[i].deviceId),
+                  itemCount: math.min(messages.length, 30),
+                  itemBuilder: (_, i) => MessageTile(
+                    message: messages[i],
+                    onTap: () => _showMessage(messages[i]),
+                    onDownload: () => _download(messages[i]),
                   ),
                 ),
               ],
@@ -423,29 +556,43 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _backgroundSheet() {
+    const commands = [
+      ('rw notify "Task 1 done" "details"', 'A message on this phone'),
+      ('rw ask "Deploy now?" -o Yes -o Later', 'A question: it waits for your answer and prints it'),
+      ('rw run -- make all', 'Runs a command, and tells you how it ended'),
+      ('rw send report.pdf', 'A file to download here'),
+      ('rw connect claude', 'Claude Code asks you here while you are away from the computer'),
+    ];
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
       builder: (ctx) => ListenableBuilder(
         listenable: hub,
         builder: (ctx, _) => SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               SwitchListTile(
                 value: hub.background,
                 onChanged: hub.setBackground,
                 title: const Text('Messages in the background'),
                 subtitle: const Text(
-                  'Stay connected while the app is closed, so messages like "Task done" arrive as '
+                  'Stay connected while the app is closed, so messages and questions arrive as '
                   'notifications. Uses almost no data; Android shows a small permanent notification.',
                 ),
               ),
-              const ListTile(
-                leading: Icon(Icons.terminal),
-                title: Text('Send from the computer'),
-                subtitle: Text('rw notify "Task 1 done" "details"'),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                child: Text('On the computer, in a terminal', style: Theme.of(ctx).textTheme.titleSmall),
               ),
+              for (final (command, does) in commands)
+                ListTile(
+                  dense: true,
+                  title: Text(command, style: const TextStyle(fontFamily: 'monospace')),
+                  subtitle: Text(does),
+                ),
             ]),
           ),
         ),
@@ -453,13 +600,24 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _header(TextTheme text, String title) => SliverPadding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+  Widget _header(TextTheme text, String title, {String? action, VoidCallback? onAction}) => SliverPadding(
+        padding: EdgeInsets.fromLTRB(20, 16, 8, action == null ? 8 : 0),
         sliver: SliverToBoxAdapter(
-          child: Text(title, style: text.titleSmall?.copyWith(color: Theme.of(context).colorScheme.primary)),
+          child: Row(children: [
+            Expanded(
+              child: Text(title, style: text.titleSmall?.copyWith(color: Theme.of(context).colorScheme.primary)),
+            ),
+            if (action != null) TextButton(onPressed: onAction, child: Text(action)),
+          ]),
         ),
       );
 }
+
+IconData _osIcon(String os) => switch (os) {
+      'macos' => Icons.laptop_mac,
+      'windows' => Icons.desktop_windows_outlined,
+      _ => Icons.computer,
+    };
 
 class _DeviceCard extends StatelessWidget {
   const _DeviceCard({
@@ -469,6 +627,7 @@ class _DeviceCard extends StatelessWidget {
     required this.online,
     required this.onTap,
     this.onMore,
+    this.actions = const [],
   });
 
   final String name, os, subtitle;
@@ -476,11 +635,8 @@ class _DeviceCard extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onMore;
 
-  IconData get _icon => switch (os) {
-        'macos' => Icons.laptop_mac,
-        'windows' => Icons.desktop_windows_outlined,
-        _ => Icons.computer,
-      };
+  /// What can be opened besides the screen.
+  final List<(IconData, String, VoidCallback)> actions;
 
   @override
   Widget build(BuildContext context) {
@@ -492,80 +648,56 @@ class _DeviceCard extends StatelessWidget {
         child: InkWell(
           onTap: onTap,
           onLongPress: onMore,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
-            child: Row(children: [
-              Stack(clipBehavior: Clip.none, children: [
-                CircleAvatar(
-                  radius: 24,
-                  backgroundColor: scheme.primaryContainer,
-                  child: Icon(_icon, color: scheme.onPrimaryContainer),
-                ),
-                if (online)
-                  Positioned(
-                    right: -1,
-                    bottom: -1,
-                    child: Container(
-                      width: 14,
-                      height: 14,
-                      decoration: BoxDecoration(
-                        color: Colors.greenAccent.shade400,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: scheme.surfaceContainerHighest, width: 2.5),
+          child: Column(children: [
+            Padding(
+              padding: EdgeInsets.fromLTRB(16, 14, 8, actions.isEmpty ? 14 : 4),
+              child: Row(children: [
+                Stack(clipBehavior: Clip.none, children: [
+                  CircleAvatar(
+                    radius: 24,
+                    backgroundColor: scheme.primaryContainer,
+                    child: Icon(_osIcon(os), color: scheme.onPrimaryContainer),
+                  ),
+                  if (online)
+                    Positioned(
+                      right: -1,
+                      bottom: -1,
+                      child: Container(
+                        width: 14,
+                        height: 14,
+                        decoration: BoxDecoration(
+                          color: Colors.greenAccent.shade400,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: scheme.surfaceContainerHighest, width: 2.5),
+                        ),
                       ),
                     ),
-                  ),
+                ]),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(name, style: Theme.of(context).textTheme.titleMedium, overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 2),
+                    Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+                  ]),
+                ),
+                if (onMore != null)
+                  IconButton(onPressed: onMore, icon: const Icon(Icons.more_vert))
+                else
+                  const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.chevron_right)),
               ]),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(name, style: Theme.of(context).textTheme.titleMedium, overflow: TextOverflow.ellipsis),
-                  const SizedBox(height: 2),
-                  Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+            ),
+            if (actions.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                child: Row(children: [
+                  for (final (icon, label, run) in actions)
+                    Expanded(child: TextButton.icon(onPressed: run, icon: Icon(icon, size: 18), label: Text(label))),
                 ]),
               ),
-              if (onMore != null)
-                IconButton(onPressed: onMore, icon: const Icon(Icons.more_vert))
-              else
-                const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.chevron_right)),
-            ]),
-          ),
+          ]),
         ),
       ),
-    );
-  }
-}
-
-class _MessageTile extends StatelessWidget {
-  const _MessageTile({required this.message, required this.onTap});
-  final HubMessage message;
-  final VoidCallback onTap;
-
-  String _when() {
-    final t = DateTime.fromMillisecondsSinceEpoch(message.ts);
-    final now = DateTime.now();
-    final hm = '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
-    return now.difference(t).inHours < 20 && now.day == t.day ? hm : '${t.day}/${t.month} $hm';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return ListTile(
-      onTap: onTap,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-      leading: CircleAvatar(
-        radius: 18,
-        backgroundColor: scheme.secondaryContainer,
-        child: Icon(Icons.notifications_outlined, size: 18, color: scheme.onSecondaryContainer),
-      ),
-      title: Text(message.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        [if (message.body.isNotEmpty) message.body, message.deviceName].join('\n'),
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-      ),
-      trailing: Text(_when(), style: Theme.of(context).textTheme.bodySmall),
     );
   }
 }
