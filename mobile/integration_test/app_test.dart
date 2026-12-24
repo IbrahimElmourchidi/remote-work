@@ -23,9 +23,16 @@ void main() {
           for (final e in find.byType(Text).evaluate()) (e.widget as Text).data ?? '',
         ].where((t) => t.isNotEmpty).join(' | ');
 
+    String? toast;
     Future<void> until(String what, bool Function() ready, {int seconds = 30}) async {
       final started = DateTime.now();
       while (!ready()) {
+        final said = find.descendant(of: find.byType(SnackBar), matching: find.byType(Text)).evaluate();
+        if (said.isNotEmpty) {
+          final text = (said.first.widget as Text).data;
+          if (text != toast) debugPrint('The app says: $text');
+          toast = text;
+        }
         if (DateTime.now().difference(started).inSeconds > seconds) fail('No $what. On the screen: ${onScreen()}');
         await tester.pump(const Duration(milliseconds: 100));
       }

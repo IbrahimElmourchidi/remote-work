@@ -129,8 +129,18 @@ impl Terminals {
         let reading = terminal.clone();
         let read = std::thread::Builder::new().name("terminal".into()).spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
+            // Windows asks where the cursor is and waits for the answer before it
+            // starts the program. Maybe nobody is looking yet, so answer here.
+            let mut answered = !cfg!(windows);
             while let Ok(n @ 1..) = reader.read(&mut buf) {
-                reading.print(&buf[..n]);
+                match without_question(&buf[..n]).filter(|_| !answered) {
+                    Some(rest) => {
+                        answered = true;
+                        reading.write(b"\x1b[1;1R");
+                        reading.print(&rest);
+                    }
+                    None => reading.print(&buf[..n]),
+                }
             }
         });
         let (all, ended) = (self.clone(), terminal.clone());
@@ -285,6 +295,13 @@ fn after_line_break(data: &[u8], from: usize) -> usize {
     data[from..].iter().position(|b| *b == b'\n').map_or(from, |i| from + i + 1)
 }
 
+/// `data` without "where is the cursor?" (`ESC [ 6 n`), if that is in it.
+fn without_question(data: &[u8]) -> Option<Vec<u8>> {
+    const QUESTION: &[u8] = b"\x1b[6n";
+    let at = data.windows(QUESTION.len()).position(|w| w == QUESTION)?;
+    Some([&data[..at], &data[at + QUESTION.len()..]].concat())
+}
+
 /// Programs set the title with `ESC ] 0 ; title BEL` (or `ESC \`).
 fn last_title(data: &[u8]) -> Option<String> {
     let start = (0..data.len().saturating_sub(4)).rev().find(|&i| {
@@ -373,5 +390,12 @@ mod tests {
         assert_eq!(last_title(b"x\x1b]0;one\x07y\x1b]2;two \x1b\\z").as_deref(), Some("two"));
         assert_eq!(last_title(b"\x1b]0;cut off"), None);
         assert_eq!(last_title(b"\x1b"), None);
+    }
+
+    #[test]
+    fn the_first_question_of_windows() {
+        assert_eq!(without_question(b"\x1b[?9001h\x1b[6nC:\\>").as_deref(), Some(&b"\x1b[?9001hC:\\>"[..]));
+        assert_eq!(without_question(b"\x1b[6n").as_deref(), Some(&b""[..]));
+        assert_eq!(without_question(b"\x1b[6"), None);
     }
 }

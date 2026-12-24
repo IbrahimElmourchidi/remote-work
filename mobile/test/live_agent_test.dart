@@ -143,24 +143,26 @@ Future<void> sound(AgentConnection again) async {
 
 /// Without the screen: status, clipboard, terminals, files.
 Future<void> tools(AgentConnection c) async {
-  const patience = Duration(seconds: 5);
+  Future<T> within<T>(Future<T> f, String what, [String Function()? soFar]) => f.timeout(const Duration(seconds: 10),
+      onTimeout: () => fail('no $what${soFar == null ? '' : '; so far: ${jsonEncode(soFar())}'}'));
+
+  final status = Completer<void>();
+  c.status.addListener(() => status.isCompleted ? null : status.complete());
   c.getStatus();
-  while (c.status.value == null) {
-    await Future<void>.delayed(const Duration(milliseconds: 50)).timeout(patience);
-  }
+  await within(status.future, 'status');
   expect(c.status.value!.memoryTotal, greaterThan(1 << 20));
 
   final copied = c.clipboard.first;
   c.setClipboard('from the phone, من الموبايل');
-  expect(await copied.timeout(patience), 'from the phone, من الموبايل');
+  expect(await within(copied, 'clipboard'), 'from the phone, من الموبايل');
 
   final opened = c.terminalOpened.first;
   final printed = StringBuffer();
   final sub = c.terminalOutput.listen((o) => printed.write(utf8.decode(o.$2, allowMalformed: true)));
   c.openTerminal(cols: 60, rows: 20);
-  final id = (await opened.timeout(patience)).id;
+  final id = (await within(opened, 'terminal')).id;
   c.writeTerminal(id, utf8.encode(Platform.isWindows ? 'set /a 40+2 & exit\r' : r'echo "sum: $((40+2))"; exit' '\r'));
-  expect(await c.terminalClosed.first.timeout(patience), id);
+  expect(await within(c.terminalClosed.first, 'end of the terminal', () => '$printed'), id);
   expect('$printed', contains(Platform.isWindows ? '42' : 'sum: 42'));
   await sub.cancel();
 

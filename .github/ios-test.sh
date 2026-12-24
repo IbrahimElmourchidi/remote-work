@@ -2,14 +2,17 @@
 # Drives the app on the simulated iPhone $IPHONE, which shares the Mac's network.
 set -euo pipefail
 source .github/start-agent.sh
-# Built first, so that the film only shows the test.
-(cd mobile && flutter build ios --simulator --debug)
-xcrun simctl io "$IPHONE" recordVideo --codec h264 --force live/iphone.mp4 &
-film=$!
+# A picture every few seconds; the film of `simctl` leaves out most of the test.
+mkdir -p live/pictures
+while :; do
+  xcrun simctl io "$IPHONE" screenshot --type=jpeg "live/pictures/$(date +%H%M%S).jpg" > /dev/null 2>&1 || true
+  sleep 2
+done &
+pictures=$!
 code=0
 (cd mobile && flutter test integration_test -d "$IPHONE" \
   --dart-define=AGENT_PIN="$AGENT_PIN" --dart-define=AGENT_PORT="$AGENT_PORT") || code=$?
-xcrun simctl io "$IPHONE" screenshot live/last.png || true
-kill -INT "$film" && wait "$film" || true
+kill "$pictures"
+"$AGENT_RW" status || true
 rm -rf "live/Remote Work.app" live/config
 exit "$code"

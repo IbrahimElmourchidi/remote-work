@@ -279,7 +279,7 @@ flutter test integration_test -d <device> --dart-define=AGENT_PIN=123456 --dart-
 ```
 
 GitHub Actions does both with the finished packages: the first on Linux, Windows and
-macOS, the second on a simulated iPhone, of which it keeps a film (`ios-test`).
+macOS, the second on a simulated iPhone, of which it keeps pictures (`ios-test`).
 
 ## Releases
 
