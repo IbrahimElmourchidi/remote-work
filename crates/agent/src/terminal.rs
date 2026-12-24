@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,12 +21,15 @@ const HISTORY: usize = 256 * 1024;
 /// Someone further behind than this gets the latest screens instead of everything.
 const MAX_BEHIND: u64 = 96 * 1024;
 const MAX_TERMINALS: usize = 20;
+/// Pieces typed or pasted that wait for the program to read them.
+const MAX_UNREAD: usize = 256;
 
 pub struct Terminal {
     pub id: u32,
     shell: String,
     state: Mutex<State>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Typed by its own thread: writing waits while the program does not read.
+    keys: SyncSender<Vec<u8>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     /// Bytes printed so far; `None` once the program ended.
@@ -93,6 +97,18 @@ impl Terminals {
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave); // or reading never ends
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (keys, typed) = mpsc::sync_channel::<Vec<u8>>(MAX_UNREAD);
+        std::thread::Builder::new()
+            .name("terminal-keys".into())
+            .spawn(move || {
+                for data in typed {
+                    if let Err(e) = writer.write_all(&data).and_then(|()| writer.flush()) {
+                        tracing::debug!("terminal {id}: {e}");
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
         let terminal = Arc::new(Terminal {
             id,
             shell,
@@ -103,7 +119,7 @@ impl Terminals {
                 size: (cols, rows),
                 last_output: Instant::now(),
             }),
-            writer: Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?),
+            keys,
             master: Mutex::new(pair.master),
             killer: Mutex::new(child.clone_killer()),
             printed: watch::channel(Some(0)).0,
@@ -176,10 +192,10 @@ impl Terminal {
         self.printed.send_replace(Some(end));
     }
 
+    /// Never waits. What a program leaves unread for too long is dropped.
     pub fn write(&self, data: &[u8]) {
-        let mut w = self.writer.lock().unwrap();
-        if let Err(e) = w.write_all(data).and_then(|()| w.flush()) {
-            tracing::debug!("terminal {}: {e}", self.id);
+        if self.keys.try_send(data.to_vec()).is_err() {
+            tracing::debug!("terminal {}: the program does not read what is typed", self.id);
         }
     }
 
@@ -332,6 +348,24 @@ mod tests {
         assert!(late.starts_with(RESET) && late.len() <= MAX_BEHIND as usize + RESET.len());
         assert!(String::from_utf8(late).unwrap().contains("199999\r\n200000\r\nfinished"));
         t.close();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pasting_into_a_program_that_does_not_read() {
+        let all = Arc::new(Terminals::default());
+        let cmd = ["sh", "-c", "stty raw -echo; echo ready; sleep 60"].map(String::from);
+        let t = all.open(&cmd, None, 80, 24).unwrap();
+        let mut view = t.view();
+        read_until(&mut view, "ready").await;
+        let started = Instant::now();
+        for _ in 0..MAX_UNREAD * 2 {
+            t.write(&[b'x'; 10_000]);
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        t.close();
+        tokio::time::timeout(Duration::from_secs(5), async { while view.next().await.is_some() {} }).await.unwrap();
+        assert!(all.list().is_empty());
     }
 
     #[test]

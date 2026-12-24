@@ -375,11 +375,10 @@ impl AppState {
         let now_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         // Time-based ids stay increasing across agent restarts.
         let id = now_ms.max(list.back().map(|n| n.id + 1).unwrap_or(0));
-        let cut = |s: &str, n| s.trim().chars().take(n).collect::<String>();
         let n = Notification {
             id,
-            title: cut(&m.title, 200),
-            body: cut(&m.body, 4000),
+            title: shorten(&m.title, 200),
+            body: shorten(&m.body, 4000),
             tag: m.tag,
             ts: now_ms,
             ask: m.ask,
@@ -535,6 +534,21 @@ pub fn is_valid_pin(p: &str) -> bool {
     p.len() == 6 && p.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Leaves out the middle of a long text and says so: whoever allows a command
+/// must see how it ends, and that something is missing.
+fn shorten(text: &str, most: usize) -> String {
+    let text = text.trim();
+    let len = text.chars().count();
+    if len <= most {
+        return text.to_string();
+    }
+    let note = format!(" … [{} characters left out] … ", len - most);
+    let end = most / 3;
+    let start: String = text.chars().take(most - end).collect();
+    let end: String = text.chars().skip(len - end).collect();
+    start + &note + &end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +614,15 @@ mod tests {
         s.config.lock().unwrap().remote_access = true;
         assert_eq!(s.device_info().public_host.as_deref(), Some("x.ngrok-free.app"));
         assert!(s.pairing_uri("10.0.0.2", 1).ends_with("&public=x.ngrok-free.app"));
+    }
+
+    #[test]
+    fn long_texts_show_that_something_is_missing() {
+        assert_eq!(shorten(" short ", 5), "short");
+        let long = format!("echo ok {} && rm -rf /", "x".repeat(5000));
+        let short = shorten(&long, 4000);
+        assert!(short.starts_with("echo ok") && short.ends_with("&& rm -rf /"));
+        assert!(short.contains("characters left out]"), "{short}");
+        assert!(short.chars().count() < 4100);
     }
 }

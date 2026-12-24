@@ -107,11 +107,12 @@ fn list_dir(dir: &Path) -> std::io::Result<FileList> {
 /// Sends a file; `Range: bytes=N-` continues a download that was cut off.
 pub async fn download(Query(q): Query<PathQuery>, headers: HeaderMap) -> Response {
     let open = async {
-        let mut f = tokio::fs::File::open(&q.path).await?;
-        let meta = f.metadata().await?;
-        if !meta.is_file() {
+        // Asked before opening: opening a pipe waits for whoever writes to it.
+        if !tokio::fs::metadata(&q.path).await?.is_file() {
             return Err(std::io::Error::other("This is not a file."));
         }
+        let mut f = tokio::fs::File::open(&q.path).await?;
+        let meta = f.metadata().await?;
         let start = range_start(&headers).filter(|s| *s <= meta.len());
         if let Some(s) = start {
             f.seek(SeekFrom::Start(s)).await?;
