@@ -52,8 +52,11 @@ void main() {
     }
 
     Future<void> tap(Finder f) async {
-      await until(f.describeMatch(Plurality.zero), () => f.evaluate().isNotEmpty);
-      await tester.tap(f.first);
+      // Messages cover the buttons at the bottom for a moment.
+      final free = f.hitTestable();
+      await until(f.describeMatch(Plurality.zero), () => free.evaluate().isNotEmpty);
+      await until('nothing in front of it', () => free.evaluate().isNotEmpty);
+      await tester.tap(free.first);
       await tester.pump();
     }
 
