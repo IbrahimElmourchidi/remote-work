@@ -6,13 +6,14 @@ use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use protocol::{BinKind, ButtonAction, ClientMsg, InputEvent, MouseButton, ServerMsg, SessionMode};
+use protocol::{Ask, BinKind, ButtonAction, ClientMsg, FileRef, InputEvent, MouseButton, ServerMsg, SessionMode};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::app_window::Windows;
@@ -21,7 +22,8 @@ use crate::input::{InputCmd, View};
 use crate::recorder::{self, MicRecorder};
 use crate::desktop_audio::DesktopAudio;
 use crate::virtual_mic::VirtualMic;
-use crate::state::{AppState, MicStatus, PinCheck};
+use crate::state::{AppState, Feed, MicStatus, NewMessage, PinCheck};
+use crate::tools::Tools;
 use crate::traffic::{Conn, Traffic};
 
 /// The phone pings every 5 s; silence this long means the connection is dead
@@ -37,19 +39,71 @@ struct Ctx {
 }
 
 pub fn router(state: Arc<AppState>, port: u16) -> Router {
+    let ctx = Ctx { state, port };
     Router::new()
         .route("/api/info", get(info))
         .route("/api/notify", post(notify))
+        .route("/api/ask", post(ask))
+        .route("/api/terminal", post(local_terminal))
+        .route("/api/show", post(show_window))
         .route("/api/usage", get(usage))
         .route("/ws", get(ws_upgrade))
-        .with_state(Ctx { state, port })
+        .merge(file_routes(ctx.clone(), false))
+        .with_state(ctx)
 }
 
-/// What the internet tunnel serves: only the authenticated WebSocket.
+/// What the internet tunnel serves: only what needs a phone's token.
 /// Tunnel connections come from loopback, so the "only from this computer"
 /// endpoints must not exist here.
 pub fn internet_router(state: Arc<AppState>) -> Router {
-    Router::new().route("/ws", get(ws_upgrade_internet)).with_state(Ctx { state, port: 0 })
+    let ctx = Ctx { state, port: 0 };
+    Router::new()
+        .route("/ws", get(ws_upgrade_internet))
+        .merge(file_routes(ctx.clone(), true))
+        .with_state(ctx)
+}
+
+fn file_routes(ctx: Ctx, internet: bool) -> Router<Ctx> {
+    let guard = move |State(ctx): State<Ctx>, ConnectInfo(conn): ConnectInfo<Conn>, req: Request, next: Next| async move {
+        let token = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let known = token.is_some_and(|t| ctx.state.config.lock().unwrap().find_client(t).is_some());
+        if !known {
+            tokio::time::sleep(Duration::from_secs(1)).await; // slow down guessing
+            return (StatusCode::UNAUTHORIZED, "This phone is not paired.").into_response();
+        }
+        let state = ctx.state.clone();
+        conn.traffic.when_closed(move |t| {
+            let (sent, received) = t.take_new();
+            state.add_usage(sent, received, internet);
+        });
+        next.run(req).await
+    };
+    Router::new()
+        .route("/api/files", get(crate::files::list))
+        .route("/api/file", get(crate::files::download))
+        .route("/api/upload", put(upload))
+        .route_layer(axum::middleware::from_fn_with_state(ctx, guard))
+}
+
+async fn upload(
+    State(ctx): State<Ctx>,
+    query: Query<crate::files::UploadQuery>,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    match crate::files::upload(query, body).await {
+        Ok((path, size)) => {
+            tracing::info!("received {} ({})", path.display(), protocol::human_bytes(size));
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let file = FileRef { path: path.display().to_string(), name, size };
+            *ctx.state.last_upload.lock().unwrap() = Some(path);
+            Json(file).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 /// A request made by a program on this computer, not relayed by a proxy the
@@ -58,12 +112,38 @@ fn from_this_computer(conn: &Conn, headers: &HeaderMap) -> bool {
     conn.peer.ip().is_loopback() && !headers.contains_key("x-forwarded-for")
 }
 
+/// Also proves that it runs as the same user, and is not a web page in a
+/// browser: it could read our settings folder.
+fn from_this_user(conn: &Conn, headers: &HeaderMap) -> bool {
+    let Ok(key) = crate::config::local_key() else { return false };
+    let given = headers.get("x-rw-key").map(|v| v.as_bytes()).unwrap_or_default();
+    from_this_computer(conn, headers) && crate::config::constant_time_eq(given, key.as_bytes())
+}
+
+fn refused() -> axum::response::Response {
+    (StatusCode::FORBIDDEN, "only for programs of this user on this computer").into_response()
+}
+
+async fn show_window(
+    State(ctx): State<Ctx>,
+    ConnectInfo(conn): ConnectInfo<Conn>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !from_this_user(&conn, &headers) {
+        return refused();
+    }
+    if ctx.state.show_window.receiver_count() == 0 {
+        return (StatusCode::CONFLICT, "Remote Work runs without a window (--headless)").into_response();
+    }
+    ctx.state.show_window.send_modify(|n| *n += 1);
+    "ok".into_response()
+}
+
 /// Unauthenticated probe: the phone calls it when it sees this computer on
 /// the network, which also proves the port is reachable through the firewall.
 async fn info(State(ctx): State<Ctx>, ConnectInfo(conn): ConnectInfo<Conn>) -> impl IntoResponse {
     ctx.state.note_contact(conn.peer, ctx.port);
-    // The internet address is only for paired phones.
-    Json(protocol::DeviceInfo { public_host: None, ..ctx.state.device_info() })
+    Json(ctx.state.public_info())
 }
 
 /// Local-only: live and past data usage, for `rw usage` and scripts.
@@ -94,6 +174,15 @@ struct NotifyRequest {
     body: String,
     #[serde(default)]
     tag: Option<String>,
+    /// Attach a picture of the screen.
+    #[serde(default)]
+    screenshot: bool,
+    /// Offer this file for download.
+    #[serde(default)]
+    file: Option<String>,
+    /// Only while nobody uses the computer.
+    #[serde(default)]
+    away_only: bool,
 }
 
 /// Local-only: lets scripts / the `rw` CLI send a message to the phones.
@@ -106,12 +195,205 @@ async fn notify(
     if !from_this_computer(&conn, &headers) {
         return (StatusCode::FORBIDDEN, "only from this computer").into_response();
     }
+    if (req.screenshot || req.file.is_some()) && !from_this_user(&conn, &headers) {
+        return refused();
+    }
     if req.title.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "title is required").into_response();
     }
-    let (n, listeners) = ctx.state.notify(req.title.trim(), req.body.trim(), req.tag);
+    if req.away_only && idle().await.is_none_or(|i| i < AWAY_AFTER) {
+        return Json(serde_json::json!({ "delivered_to": 0, "reason": "here" })).into_response();
+    }
+    let file = match req.file.map(file_ref).transpose() {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let image = if req.screenshot {
+        tokio::task::spawn_blocking(capture::small_screenshot).await.ok().flatten()
+    } else {
+        None
+    };
+    let message = NewMessage { title: req.title, body: req.body, tag: req.tag, file, image, ask: None };
+    let (n, listeners) = ctx.state.send_message(message);
     tracing::info!("message \"{}\" → {listeners} phone(s)", n.title);
     Json(serde_json::json!({ "id": n.id, "delivered_to": listeners })).into_response()
+}
+
+fn file_ref(path: String) -> Result<FileRef, String> {
+    let full = std::fs::canonicalize(&path).map_err(|e| format!("{path}: {e}"))?;
+    let meta = std::fs::metadata(&full).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a file"));
+    }
+    let name = full.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // Windows: \\?\C:\… means the same as C:\…
+    let path = full.display().to_string();
+    let path = path.strip_prefix(r"\\?\").map(String::from).unwrap_or(path);
+    Ok(FileRef { path, name, size: meta.len() })
+}
+
+#[derive(serde::Deserialize)]
+struct AskRequest {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    options: Vec<String>,
+    /// Accept any text, not only the options.
+    #[serde(default)]
+    text: bool,
+    /// Give up after this many seconds.
+    #[serde(default)]
+    timeout: Option<u64>,
+    /// Ask only while nobody uses the computer; give up when somebody does.
+    #[serde(default)]
+    away_only: bool,
+}
+
+async fn idle() -> Option<Duration> {
+    tokio::task::spawn_blocking(crate::system::idle).await.ok().flatten()
+}
+
+/// No mouse or keyboard for this long means that nobody is there.
+const AWAY_AFTER: Duration = Duration::from_secs(60);
+
+/// Local-only: sends a question to the phones and answers when one of them does.
+/// Closing the connection withdraws the question.
+async fn ask(
+    State(ctx): State<Ctx>,
+    ConnectInfo(conn): ConnectInfo<Conn>,
+    headers: HeaderMap,
+    Json(req): Json<AskRequest>,
+) -> axum::response::Response {
+    if !from_this_user(&conn, &headers) {
+        return refused();
+    }
+    if req.title.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "a question is required").into_response();
+    }
+    let no_answer = |reason: &str| Json(serde_json::json!({ "answer": null, "reason": reason })).into_response();
+    if req.away_only && idle().await.is_none_or(|i| i < AWAY_AFTER) {
+        return no_answer("here");
+    }
+    let options: Vec<String> = req.options.iter().map(|o| o.trim().chars().take(80).collect()).take(8).collect();
+    let details = Ask { text: req.text || options.is_empty(), options, ..Default::default() };
+    let message = NewMessage { title: req.title, body: req.body, ask: Some(details), ..Default::default() };
+    let (mut question, listeners) = ctx.state.ask(message);
+    tracing::info!("question {} → {listeners} phone(s)", question.id);
+
+    let came_back = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if req.away_only && idle().await.is_some_and(|i| i < Duration::from_secs(3)) {
+                return;
+            }
+        }
+    };
+    let limit = Duration::from_secs(req.timeout.unwrap_or(24 * 3600).clamp(1, 7 * 24 * 3600));
+    tokio::select! {
+        Some(answer) = question.answer() => Json(serde_json::json!({ "answer": answer })).into_response(),
+        _ = came_back => no_answer("here"),
+        _ = tokio::time::sleep(limit) => no_answer("timeout"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalRequest {
+    /// Join this one instead of starting another.
+    #[serde(default)]
+    id: Option<u32>,
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    dir: Option<std::path::PathBuf>,
+    /// Only tell what is open.
+    #[serde(default)]
+    list: bool,
+    #[serde(default)]
+    cols: u16,
+    #[serde(default)]
+    rows: u16,
+}
+
+/// Local-only: `rw term`. Starts a terminal phones can see too, and turns the
+/// connection into its keyboard and screen. From `rw`: `[0][u32 LE length][keys]`
+/// or `[1][u16 LE columns][u16 LE rows]`. To `rw`: what is printed.
+async fn local_terminal(State(ctx): State<Ctx>, req: Request) -> axum::response::Response {
+    let (mut parts, body) = req.into_parts();
+    let Some(ConnectInfo(conn)) = parts.extensions.get::<ConnectInfo<Conn>>().cloned() else { return refused() };
+    if !from_this_user(&conn, &parts.headers) {
+        return refused();
+    }
+    let bad = |e: String| (StatusCode::BAD_REQUEST, e).into_response();
+    let req: TerminalRequest = match axum::body::to_bytes(body, 1 << 20).await {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(r) => r,
+            Err(e) => return bad(e.to_string()),
+        },
+        Err(e) => return bad(e.to_string()),
+    };
+    if req.list {
+        return Json(ctx.state.terminals.list()).into_response();
+    }
+    let Some(upgrade) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() else {
+        return bad("upgrade expected".into());
+    };
+    let terminal = match req.id {
+        Some(id) => ctx.state.terminals.get(id).ok_or(format!("there is no terminal {id}")),
+        None => ctx.state.terminals.open(&req.command, req.dir, req.cols, req.rows),
+    };
+    let terminal = match terminal {
+        Ok(t) => t,
+        Err(e) => return bad(e),
+    };
+    terminal.resize(req.cols, req.rows);
+    let id = terminal.id;
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(io) = upgrade.await else { return };
+        let (mut from, mut to) = tokio::io::split(hyper_util::rt::TokioIo::new(io));
+        // The user's own terminal: keep what is above.
+        let mut view = terminal.view().clearing_only_the_screen();
+        let printing = async {
+            while let Some(data) = view.next().await {
+                if to.write_all(&data).await.is_err() || to.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown().await;
+        };
+        let typing = async {
+            let mut size = (req.cols, req.rows);
+            loop {
+                match from.read_u8().await? {
+                    0 => {
+                        let mut data = vec![0; from.read_u32_le().await?.min(1 << 20) as usize];
+                        from.read_exact(&mut data).await?;
+                        // Whoever types decides the size.
+                        terminal.resize(size.0, size.1);
+                        terminal.write(&data);
+                    }
+                    _ => {
+                        size = (from.read_u16_le().await?, from.read_u16_le().await?);
+                        terminal.resize(size.0, size.1);
+                    }
+                }
+            }
+            #[allow(unreachable_code)]
+            std::io::Result::Ok(())
+        };
+        tokio::select! {
+            _ = printing => {}
+            _ = typing => {}
+        }
+    });
+    axum::response::Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", "rw-terminal")
+        .header("x-terminal", id)
+        .body(axum::body::Body::empty())
+        .expect("valid response")
 }
 
 async fn ws_upgrade(
@@ -120,7 +402,7 @@ async fn ws_upgrade(
     ConnectInfo(conn): ConnectInfo<Conn>,
 ) -> impl IntoResponse {
     ctx.state.note_contact(conn.peer, ctx.port);
-    let link = Link { peer: conn.peer.ip(), internet: false, traffic: conn.traffic };
+    let link = Link { peer: conn.peer.ip(), internet: false, encrypted: conn.encrypted, traffic: conn.traffic };
     accept_ws(ws, ctx.state, link)
 }
 
@@ -137,14 +419,15 @@ async fn ws_upgrade_internet(
         .and_then(|v| v.split(',').next())
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(conn.peer.ip());
-    accept_ws(ws, ctx.state, Link { peer, internet: true, traffic: conn.traffic })
+    accept_ws(ws, ctx.state, Link { peer, internet: true, encrypted: true, traffic: conn.traffic })
 }
 
 /// How a phone is connected.
-struct Link {
-    peer: IpAddr,
-    internet: bool,
-    traffic: Arc<Traffic>,
+pub struct Link {
+    pub peer: IpAddr,
+    pub internet: bool,
+    pub encrypted: bool,
+    pub traffic: Arc<Traffic>,
 }
 
 fn accept_ws(ws: WebSocketUpgrade, state: Arc<AppState>, link: Link) -> axum::response::Response {
@@ -168,6 +451,7 @@ async fn notify_session(
     // Subscribe before reading the backlog so nothing falls in between;
     // the phone ignores ids it has already shown.
     let mut live = state.notify_tx.subscribe();
+    sink.send(text(&ServerMsg::OpenQuestions { ids: state.open_questions() })).await?;
     for n in state.notifications_after(after) {
         sink.send(text(&ServerMsg::Notification(n))).await?;
     }
@@ -191,18 +475,24 @@ async fn notify_session(
                 sink.send(text(&ServerMsg::PublicAddress { host })).await?;
             }
             n = live.recv() => match n {
-                Ok(n) => sink.send(text(&ServerMsg::Notification(n))).await?,
+                Ok(Feed::Message(n)) => sink.send(text(&ServerMsg::Notification(*n))).await?,
+                Ok(Feed::Answered { id, answer }) => sink.send(text(&ServerMsg::Answered { id, answer })).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             m = stream.next() => {
                 last_heard = Instant::now();
                 match m {
-                    Some(Ok(Message::Text(t))) => {
-                        if let Ok(ClientMsg::Ping { ts }) = serde_json::from_str(&t) {
-                            sink.send(text(&ServerMsg::Pong { ts })).await?;
+                    Some(Ok(Message::Text(t))) => match serde_json::from_str(&t) {
+                        Ok(ClientMsg::Ping { ts }) => sink.send(text(&ServerMsg::Pong { ts })).await?,
+                        Ok(ClientMsg::Answer { id, text: answer }) => {
+                            if !state.answer(id, &answer) {
+                                // Too late: let the phone know.
+                                sink.send(text(&ServerMsg::Answered { id, answer: None })).await?;
+                            }
                         }
-                    }
+                        _ => {}
+                    },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
                 }
@@ -212,12 +502,13 @@ async fn notify_session(
     Ok(())
 }
 
-fn text(msg: &ServerMsg) -> Message {
+pub fn text(msg: &ServerMsg) -> Message {
     Message::Text(serde_json::to_string(msg).expect("serialize").into())
 }
 
 async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow::Result<()> {
-    let Link { peer, internet, traffic } = link;
+    let Link { peer, internet, .. } = link;
+    let traffic = link.traffic.clone();
     let (mut sink, mut stream) = socket.split();
 
     // ---- 1. Authenticate (first message, 10 s deadline) ----
@@ -278,12 +569,17 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
         _ => anyhow::bail!("expected auth message"),
     };
     if mode == SessionMode::Notify {
-        let _guard = state.add_session(client_name.clone(), peer, internet, true, traffic);
+        let _guard = state.add_session(client_name.clone(), &link, true);
         tracing::info!(%peer, "listening for messages: {client_name}");
         return notify_session(sink, stream, &state, replay_after, &token_sha256).await;
     }
-    tracing::info!(%peer, internet, "connected: {client_name}");
-    let session_guard = state.add_session(client_name.clone(), peer, internet, false, traffic.clone());
+    tracing::info!(%peer, internet, encrypted = link.encrypted, "connected: {client_name}");
+    let session_guard = state.add_session(client_name.clone(), &link, false);
+    if mode == SessionMode::Tools {
+        let result = tools_session(sink, stream, &state, &link, &token_sha256).await;
+        tracing::info!(%peer, "disconnected: {client_name}");
+        return result;
+    }
     let session_id = session_guard.id;
 
     // ---- 2. Start streaming ----
@@ -296,6 +592,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(16);
     // ~200 ms of computer sound may wait; beyond that chunks are dropped.
     let (sound_tx, mut sound_rx) = mpsc::channel::<Vec<u8>>(10);
+    let (print_tx, mut print_rx) = mpsc::channel::<Vec<u8>>(1);
     let mut desktop_audio: Option<DesktopAudio> = None;
 
     {
@@ -304,8 +601,12 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
         std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                capture::run(shared, credit_rx, frame_tx, || {
-                    let _ = closed_tx.blocking_send(text(&ServerMsg::WindowClosed));
+                capture::run(shared, credit_rx, frame_tx, |event| {
+                    let msg = match event {
+                        capture::Event::WindowClosed => ServerMsg::WindowClosed,
+                        capture::Event::Monitors(monitors) => ServerMsg::Monitors { monitors, active: 0 },
+                    };
+                    let _ = closed_tx.blocking_send(text(&msg));
                 })
             })?;
     }
@@ -316,6 +617,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                 biased;
                 Some(m) = ctl_rx.recv() => m,
                 Some(a) = sound_rx.recv() => Message::Binary(a.into()),
+                Some(t) = print_rx.recv() => Message::Binary(t.into()),
                 Some(f) = frame_rx.recv() => Message::Binary(f.into()),
                 else => break,
             };
@@ -329,8 +631,10 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
     let input = state.input.lock().unwrap().clone();
     let show = |source| {
         *shared.source.lock().unwrap() = source;
+        *shared.region.lock().unwrap() = None;
         shared.force_frame.store(true, Ordering::Relaxed);
     };
+    let mut tools = Tools::new(state.clone(), ctl_tx.clone(), print_tx, internet);
     let mut held = HeldButtons::default();
     let mut mic = MicSession::default();
     let mut internet_host = state.internet_host.subscribe();
@@ -376,6 +680,8 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                 Message::Binary(b) => {
                     if b.first() == Some(&(BinKind::Audio as u8)) {
                         mic.data(&state, session_id, &b[1..]);
+                    } else {
+                        tools.binary(&b);
                     }
                     continue;
                 }
@@ -398,9 +704,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                     let view = *shared.view.lock().unwrap();
                     let _ = input.send(InputCmd::Event { event, view });
                 }
-                ClientMsg::SelectMonitor { index } if index < rects.len() => {
-                    show(Source::Monitor(index));
-                }
+                ClientMsg::SelectMonitor { index } => show(Source::Monitor(index)),
                 ClientMsg::ShowAllMonitors => show(Source::AllMonitors),
                 ClientMsg::ListWindows => {
                     let ctl_tx = ctl_tx.clone();
@@ -440,16 +744,21 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                     shared.paused.store(!video, Ordering::Relaxed);
                     tracing::info!(%peer, "video {}", if video { "resumed" } else { "paused" });
                 }
-                ClientMsg::SetQuality { max_width, quality, max_fps, patches, webp, max_bytes_per_sec } => {
+                ClientMsg::SetRegion { region } => *shared.region.lock().unwrap() = region,
+                ClientMsg::SetQuality { max_width, quality, max_fps, patches, webp, max_bytes_per_sec, moves } => {
                     *shared.settings.lock().unwrap() =
-                        capture::StreamSettings { max_width, quality, max_fps, patches, webp, max_bytes_per_sec };
+                        capture::StreamSettings { max_width, quality, max_fps, patches, webp, max_bytes_per_sec, moves };
                     shared.ready.store(true, Ordering::Relaxed);
                     shared.force_frame.store(true, Ordering::Relaxed);
                 }
                 ClientMsg::Ping { ts } => {
                     let _ = ctl_tx.send(text(&ServerMsg::Pong { ts })).await;
                 }
-                _ => {}
+                other => {
+                    let source = *shared.source.lock().unwrap();
+                    let view = *shared.view.lock().unwrap();
+                    tools.handle(other, source, view);
+                }
             }
         }
         anyhow::Ok(())
@@ -462,6 +771,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
         let _ = input.send(InputCmd::Event { event, view: View::default() });
     }
     mic.stop(&state, session_id);
+    drop(tools);
     drop(desktop_audio);
     drop(sound_tx);
     drop(session_guard);
@@ -470,6 +780,66 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
     drop(ctl_tx);
     writer.abort();
     tracing::info!(%peer, "disconnected: {client_name}");
+    result
+}
+
+/// Terminals, clipboard and status without a picture.
+async fn tools_session(
+    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    state: &Arc<AppState>,
+    link: &Link,
+    token_sha256: &str,
+) -> anyhow::Result<()> {
+    let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(16);
+    let (print_tx, mut print_rx) = mpsc::channel::<Vec<u8>>(1);
+    let mut tools = Tools::new(state.clone(), ctl_tx, print_tx, link.internet);
+    // Written by its own task: a slow link must not stop us from reading.
+    let mut writer = tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                Some(m) = ctl_rx.recv() => m,
+                Some(t) = print_rx.recv() => Message::Binary(t.into()),
+                else => break,
+            };
+            if sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut tick = tokio::time::interval(Duration::from_secs(if link.internet { 5 } else { 1 }));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_heard = Instant::now();
+    let result = loop {
+        tokio::select! {
+            m = stream.next() => {
+                last_heard = Instant::now();
+                match m {
+                    Some(Ok(Message::Text(t))) => match serde_json::from_str(&t) {
+                        Ok(m) => tools.handle(m, Source::Monitor(0), View::default()),
+                        Err(e) => tracing::debug!("bad message: {e}"),
+                    },
+                    Some(Ok(Message::Binary(b))) => tools.binary(&b),
+                    Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => break Err(e.into()),
+                }
+            }
+            _ = tick.tick() => {
+                link.traffic.sample();
+                if last_heard.elapsed() > DEAD_AFTER_BACKGROUND {
+                    break Err(anyhow::anyhow!("the phone stopped answering"));
+                }
+                if !state.config.lock().unwrap().is_paired(token_sha256) {
+                    break Err(anyhow::anyhow!("this phone was forgotten"));
+                }
+                tools.send(ServerMsg::Traffic(link.traffic.info()));
+            }
+            _ = &mut writer => break Ok(()),
+        }
+    };
+    writer.abort();
     result
 }
 

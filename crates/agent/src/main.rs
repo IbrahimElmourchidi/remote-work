@@ -2,24 +2,36 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app_window;
+mod autostart;
+mod awake;
 mod capture;
+mod claude_code;
+mod clipboard;
 mod config;
 mod controller;
 mod desktop_audio;
 mod diagnostics;
 mod discovery;
+mod files;
 mod firewall;
 mod input;
 mod installer;
+mod local_api;
 mod net;
 mod pcm;
 mod recorder;
+mod screen;
 mod server;
 mod state;
+mod system;
+mod terminal;
+mod tls;
+mod tools;
 mod traffic;
 mod tunnel;
 mod ui;
 mod virtual_mic;
+mod watch;
 
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
@@ -37,7 +49,13 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let headless = std::env::args().any(|a| a == "--headless");
+    let flag = |name: &str| std::env::args().any(|a| a == name);
+    let headless = flag("--headless");
+    // Started together with the computer: no window until someone asks for it.
+    let background = flag("--background");
+    if !headless && already_running(background) {
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let mut config = Config::load_or_create()?;
@@ -47,6 +65,14 @@ fn main() -> anyhow::Result<()> {
         config.port = p;
     }
     let state = AppState::new(config, input::spawn());
+    match Config::path().and_then(|p| tls::load_or_create(p.parent().unwrap_or(&p))) {
+        Ok(id) => _ = state.tls.set(id),
+        Err(e) => tracing::warn!("connections on this network are not encrypted: {e}"),
+    }
+    // Must exist before `rw` looks for it.
+    if let Err(e) = config::local_key() {
+        tracing::warn!("some rw commands will not work: {e}");
+    }
     virtual_mic::cleanup_stale();
     std::thread::spawn(installer::install_rw_quietly);
     let ctl = Controller::new(rt, state);
@@ -54,6 +80,7 @@ fn main() -> anyhow::Result<()> {
     // would live on and keep the internet address busy.
     let stop = shutdown_signal(&ctl);
     ctl.start();
+    ctl.keep_awake();
     // `--remote` / `--remote=cloudflare` turn internet access on for computers
     // without a window.
     if let Some(a) = args.iter().find(|a| *a == "--remote" || a.starts_with("--remote=")) {
@@ -95,9 +122,65 @@ fn main() -> anyhow::Result<()> {
         })
         .await;
     });
-    let result = ui::run(ctl.clone());
+    autostart::add_to_menu();
+    #[cfg(target_os = "linux")]
+    end_with_the_desktop(ctl.clone());
+    let result = windows(&ctl, background);
     ctl.shutdown();
     result
+}
+
+/// Shows the window, and again whenever someone asks for it, until the user quits.
+fn windows(ctl: &std::sync::Arc<Controller>, mut hidden: bool) -> anyhow::Result<()> {
+    let mut wanted = ctl.state.show_window.subscribe();
+    loop {
+        if !hidden {
+            ui::run(ctl.clone())?;
+            if !ctl.keep_running() {
+                return Ok(());
+            }
+            wanted.borrow_and_update(); // asked for while it was still open
+            tracing::info!("the window is closed; phones can still connect");
+        }
+        hidden = false;
+        // Never fails: the state owns the other end.
+        let _ = ctl.rt.block_on(wanted.changed());
+    }
+}
+
+/// Asks the agent that runs already to show its window.
+fn already_running(background: bool) -> bool {
+    if std::env::args().any(|a| a == "--port") {
+        return false; // a second one for development
+    }
+    if background {
+        return local_api::request("GET", "/api/usage", None).is_ok();
+    }
+    local_api::request("POST", "/api/show", None).is_ok()
+}
+
+/// Without a window nothing else notices that the user logged out, and this
+/// program would be in the way of the one started at the next login.
+#[cfg(target_os = "linux")]
+fn end_with_the_desktop(ctl: std::sync::Arc<Controller>) {
+    use std::io::Read;
+    use x11rb::connection::Connection;
+    std::thread::spawn(move || {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").and_then(|name| {
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
+            std::os::unix::net::UnixStream::connect(std::path::Path::new(&dir).join(name)).ok()
+        });
+        if let Some(mut desktop) = wayland {
+            while matches!(desktop.read(&mut [0; 64]), Ok(1..)) {}
+        } else if let Ok((desktop, _)) = x11rb::connect(None) {
+            while desktop.wait_for_event().is_ok() {}
+        } else {
+            return;
+        }
+        tracing::info!("the desktop is gone");
+        ctl.shutdown();
+        std::process::exit(0);
+    });
 }
 
 fn state_provider(ctl: &Controller) -> Provider {

@@ -2,26 +2,49 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use protocol::{DeviceInfo, Notification};
-use tokio::sync::{broadcast, watch};
+use protocol::{Ask, DeviceInfo, FileRef, Notification};
+use tokio::sync::{broadcast, oneshot, watch};
 
+use crate::clipboard::ClipboardTx;
 use crate::config::Config;
 use crate::input::InputTx;
+use crate::terminal::Terminals;
 use crate::traffic::{SessionUsage, Traffic, UsageLog};
 
 const MAX_PIN_FAILURES: u32 = 5;
 const MAX_STORED_NOTIFICATIONS: usize = 100;
+/// Older messages lose their picture.
+const MAX_STORED_IMAGES: usize = 10;
 const FIXED_PIN_LOCKOUT: Duration = Duration::from_secs(5 * 60);
 /// A random PIN is also replaced, but without a pause many connections at
 /// once could still guess fast enough to hit one eventually.
 const RANDOM_PIN_LOCKOUT: Duration = Duration::from_secs(30);
 
+/// What phones waiting for messages are told.
 #[derive(Debug, Clone)]
+pub enum Feed {
+    Message(Box<Notification>),
+    /// A question was answered, or withdrawn (`None`).
+    Answered { id: u64, answer: Option<String> },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewMessage {
+    pub title: String,
+    pub body: String,
+    pub tag: Option<String>,
+    pub ask: Option<Ask>,
+    /// Base64 JPEG.
+    pub image: Option<String>,
+    pub file: Option<FileRef>,
+}
+
+#[derive(Clone)]
 pub struct SessionInfo {
     pub id: u64,
     pub name: String,
@@ -30,6 +53,7 @@ pub struct SessionInfo {
     pub peer: IpAddr,
     /// Connected through the internet tunnel.
     pub internet: bool,
+    pub encrypted: bool,
     pub since: SystemTime,
     pub traffic: Arc<Traffic>,
 }
@@ -107,7 +131,19 @@ pub struct AppState {
     pub last_recording: Mutex<Option<std::path::PathBuf>>,
     /// Recent messages (replayed to phones that were offline) and live feed.
     notifications: Mutex<VecDeque<Notification>>,
-    pub notify_tx: broadcast::Sender<Notification>,
+    pub notify_tx: broadcast::Sender<Feed>,
+    /// Programs waiting for an answer from a phone, by message id.
+    questions: Mutex<HashMap<u64, oneshot::Sender<String>>>,
+    pub clipboard: ClipboardTx,
+    pub terminals: Arc<Terminals>,
+    /// Outlives the connection that asked for it.
+    pub watch: Mutex<Option<crate::watch::Watch>>,
+    pub tls: OnceLock<crate::tls::Identity>,
+    macs: OnceLock<Vec<String>>,
+    /// Counts requests to show the window.
+    pub show_window: watch::Sender<u64>,
+    /// The last file a phone sent.
+    pub last_upload: Mutex<Option<std::path::PathBuf>>,
     /// Internet address phones should save; sessions forward changes.
     pub internet_host: watch::Sender<Option<String>>,
     pub usage: Mutex<UsageLog>,
@@ -131,10 +167,25 @@ impl AppState {
             last_recording: Mutex::new(None),
             notifications: Mutex::new(load_notifications()),
             notify_tx: broadcast::channel(64).0,
+            questions: Mutex::default(),
+            clipboard: crate::clipboard::spawn(),
+            terminals: Arc::default(),
+            watch: Mutex::new(None),
+            tls: OnceLock::new(),
+            macs: OnceLock::new(),
+            show_window: watch::channel(0).0,
+            last_upload: Mutex::new(None),
         })
     }
 
+    /// For anyone who asks.
+    pub fn public_info(&self) -> DeviceInfo {
+        DeviceInfo { public_host: None, tls: None, macs: Vec::new(), ..self.device_info() }
+    }
+
+    /// For paired phones.
     pub fn device_info(&self) -> DeviceInfo {
+        let macs = self.macs.get_or_init(crate::system::macs).clone();
         let c = self.config.lock().unwrap();
         DeviceInfo {
             device_id: c.device_id.clone(),
@@ -142,6 +193,13 @@ impl AppState {
             os: std::env::consts::OS.into(),
             protocol: protocol::PROTOCOL_VERSION,
             public_host: c.internet_host(),
+            features: protocol::FEATURES
+                .iter()
+                .filter(|f| **f != "tls" || self.tls.get().is_some())
+                .map(|f| f.to_string())
+                .collect(),
+            tls: self.tls.get().map(|t| t.fingerprint.clone()),
+            macs,
         }
     }
 
@@ -214,6 +272,9 @@ impl AppState {
         };
         let (pin, key) = (self.current_pin(), self.pair_key());
         let mut uri = format!("remotework://pair?host={ip}&port={port}&pin={pin}&id={id}&key={key}");
+        if let Some(t) = self.tls.get() {
+            uri += &format!("&tls={}", t.fingerprint);
+        }
         if let Some(h) = internet {
             uri += &format!("&public={h}");
         }
@@ -239,24 +300,52 @@ impl AppState {
         self.sessions.lock().unwrap().clone()
     }
 
-    pub fn add_session(
-        self: &Arc<Self>,
-        name: String,
-        peer: IpAddr,
-        internet: bool,
-        listener: bool,
-        traffic: Arc<Traffic>,
-    ) -> SessionGuard {
+    pub fn add_session(self: &Arc<Self>, name: String, link: &crate::server::Link, listener: bool) -> SessionGuard {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let info = SessionInfo { id, name, peer, internet, listener, since: SystemTime::now(), traffic };
+        let info = SessionInfo {
+            id,
+            name,
+            peer: link.peer,
+            internet: link.internet,
+            encrypted: link.encrypted,
+            listener,
+            since: SystemTime::now(),
+            traffic: link.traffic.clone(),
+        };
         self.sessions.lock().unwrap().push(info);
         SessionGuard { state: self.clone(), id }
+    }
+
+    /// Why the computer must not fall asleep now.
+    pub fn busy_with(&self) -> Option<&'static str> {
+        if self.config.lock().unwrap().stay_awake {
+            Some("Phones can connect at any time")
+        } else if self.sessions.lock().unwrap().iter().any(|s| !s.listener) {
+            Some("A phone is connected")
+        } else if !self.questions.lock().unwrap().is_empty() {
+            Some("Waiting for an answer from the phone")
+        } else if self.watch.lock().unwrap().is_some() {
+            Some("Watching a window for the phone")
+        } else if self.terminals.busy(Duration::from_secs(600)) {
+            Some("A terminal is busy")
+        } else {
+            None
+        }
     }
 
     /// Writes the data used by the running sessions to the usage log, so a
     /// crash or power cut loses little.
     pub fn save_usage(&self) {
         self.record_usage(self.sessions().iter());
+    }
+
+    /// Data used outside of sessions, e.g. for files.
+    pub fn add_usage(&self, sent: u64, received: u64, internet: bool) {
+        let mut log = self.usage.lock().unwrap();
+        log.add(sent, received, internet, crate::config::now_secs());
+        if let Err(e) = log.save() {
+            tracing::warn!("could not save data usage: {e}");
+        }
     }
 
     fn record_usage<'a>(&self, sessions: impl Iterator<Item = &'a SessionInfo>) {
@@ -281,28 +370,69 @@ impl AppState {
 
     /// Stores a message and delivers it to every listening phone.
     /// Returns it and how many phones are listening right now.
-    pub fn notify(&self, title: &str, body: &str, tag: Option<String>) -> (Notification, usize) {
+    pub fn send_message(&self, m: NewMessage) -> (Notification, usize) {
         let mut list = self.notifications.lock().unwrap();
         let now_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         // Time-based ids stay increasing across agent restarts.
         let id = now_ms.max(list.back().map(|n| n.id + 1).unwrap_or(0));
+        let cut = |s: &str, n| s.trim().chars().take(n).collect::<String>();
         let n = Notification {
             id,
-            title: title.chars().take(200).collect(),
-            body: body.chars().take(4000).collect(),
-            tag,
+            title: cut(&m.title, 200),
+            body: cut(&m.body, 4000),
+            tag: m.tag,
             ts: now_ms,
+            ask: m.ask,
+            image: m.image,
+            file: m.file,
         };
         list.push_back(n.clone());
         while list.len() > MAX_STORED_NOTIFICATIONS {
             list.pop_front();
         }
+        list.iter_mut().rev().filter(|n| n.image.is_some()).skip(MAX_STORED_IMAGES).for_each(|n| n.image = None);
         if let Err(e) = save_notifications(&list) {
             tracing::warn!("could not save the message: {e}");
         }
         drop(list);
-        let listeners = self.notify_tx.send(n.clone()).unwrap_or(0);
+        let listeners = self.notify_tx.send(Feed::Message(n.clone().into())).unwrap_or(0);
         (n, listeners)
+    }
+
+    /// Sends a question; the answer comes through the returned value. Dropping
+    /// it withdraws the question.
+    pub fn ask(self: &Arc<Self>, m: NewMessage) -> (Question, usize) {
+        let (tx, answer) = oneshot::channel();
+        // Locked until it can be found, or a quick answer would get lost.
+        let mut questions = self.questions.lock().unwrap();
+        let (n, listeners) = self.send_message(NewMessage { ask: m.ask.or(Some(Ask::default())), ..m });
+        questions.insert(n.id, tx);
+        (Question { state: self.clone(), id: n.id, answer }, listeners)
+    }
+
+    /// False when nobody waits for this answer anymore.
+    pub fn answer(&self, id: u64, text: &str) -> bool {
+        let Some(tx) = self.questions.lock().unwrap().remove(&id) else { return false };
+        let text: String = text.chars().take(4000).collect();
+        self.close_question(id, Some(text.clone()));
+        tx.send(text).is_ok()
+    }
+
+    pub fn open_questions(&self) -> Vec<u64> {
+        self.questions.lock().unwrap().keys().copied().collect()
+    }
+
+    fn close_question(&self, id: u64, answer: Option<String>) {
+        let mut list = self.notifications.lock().unwrap();
+        if let Some(ask) = list.iter_mut().find(|n| n.id == id).and_then(|n| n.ask.as_mut()) {
+            ask.closed = true;
+            ask.answer = answer.clone();
+            if let Err(e) = save_notifications(&list) {
+                tracing::warn!("could not save the answer: {e}");
+            }
+        }
+        drop(list);
+        let _ = self.notify_tx.send(Feed::Answered { id, answer });
     }
 
     pub fn notifications_after(&self, after: u64) -> Vec<Notification> {
@@ -332,6 +462,27 @@ impl AppState {
     }
 }
 
+/// A program on this computer waiting for a phone.
+pub struct Question {
+    state: Arc<AppState>,
+    pub id: u64,
+    answer: oneshot::Receiver<String>,
+}
+
+impl Question {
+    pub async fn answer(&mut self) -> Option<String> {
+        (&mut self.answer).await.ok()
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        if self.state.questions.lock().unwrap().remove(&self.id).is_some() {
+            self.state.close_question(self.id, None);
+        }
+    }
+}
+
 /// Kept on disk: a phone that was away must also get the messages sent before
 /// this program was restarted.
 fn notifications_path() -> Option<std::path::PathBuf> {
@@ -342,10 +493,13 @@ fn notifications_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_notifications() -> VecDeque<Notification> {
-    notifications_path()
+    let mut list: VecDeque<Notification> = notifications_path()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Whoever asked was waiting for the program that ran before.
+    list.iter_mut().filter_map(|n| n.ask.as_mut()).for_each(|a| a.closed = true);
+    list
 }
 
 fn save_notifications(list: &VecDeque<Notification>) -> anyhow::Result<()> {
@@ -400,6 +554,31 @@ mod tests {
             assert!(matches!(s.check_pin(wrong), PinCheck::Wrong));
         }
         assert!(matches!(s.check_pin(&s.current_pin()), PinCheck::Locked));
+    }
+
+    #[tokio::test]
+    async fn questions_are_answered_once_or_withdrawn() {
+        let s = state();
+        let mut feed = s.notify_tx.subscribe();
+        let ask = |title: &str| s.ask(NewMessage { title: title.into(), ..Default::default() }).0;
+        let (mut first, second) = (ask("one"), ask("two"));
+        assert_eq!(s.open_questions().len(), 2);
+        assert!(s.answer(first.id, "yes"));
+        assert!(!s.answer(first.id, "no"));
+        assert_eq!(first.answer().await.as_deref(), Some("yes"));
+        let id = second.id;
+        drop((first, second));
+        assert!(s.open_questions().is_empty() && !s.answer(id, "late"));
+        let asks: Vec<_> = s.notifications_after(0).into_iter().filter_map(|n| n.ask).collect();
+        assert!(asks.iter().all(|a| a.closed));
+        assert_eq!(asks[0].answer.as_deref(), Some("yes"));
+        let mut answers = Vec::new();
+        while let Ok(f) = feed.try_recv() {
+            if let Feed::Answered { answer, .. } = f {
+                answers.push(answer);
+            }
+        }
+        assert_eq!(answers, [Some("yes".to_string()), None]);
     }
 
     #[test]

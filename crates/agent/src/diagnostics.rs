@@ -167,14 +167,11 @@ fn mic_check(ctl: &Controller) -> Check {
 
 fn screen_check() -> Check {
     const T: &str = "Screen capture";
-    let result = xcap::Monitor::all()
-        .map_err(|e| e.to_string())
-        .and_then(|mons| {
-            let n = mons.len();
-            let first = mons.into_iter().next().ok_or("no screens found")?;
-            first.capture_image().map_err(|e| e.to_string())?;
-            Ok(n)
-        });
+    let result = crate::screen::Screens::connect().and_then(|mut s| {
+        let first = s.area(Some(0));
+        s.grab(crate::input::Rect { w: first.w.min(16), h: first.h.min(16), ..first }, &mut Default::default())?;
+        Ok(s.infos.len())
+    });
     match result {
         Ok(n) => Check::new(T, Level::Ok, if n == 1 { "1 screen".to_string() } else { format!("{n} screens") }),
         Err(e) => {

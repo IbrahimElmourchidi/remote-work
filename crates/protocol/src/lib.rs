@@ -20,6 +20,19 @@
 //!     `width` × `height` is the size of the whole picture; no parts at all
 //!     means only the cursor moved. Acked with `FrameAck` like a full picture.
 //!
+//!   - `BinKind::Region` (server → client): a whole picture of only a part of the
+//!     view, after `ClientMsg::SetRegion`:
+//!     `[0x05][u32 LE frame_id][f32 LE cursor_x][f32 LE cursor_y][f32 LE x][f32 LE y][f32 LE w][f32 LE h][image bytes…]`.
+//!     Cursor and touches stay relative to the whole view. Patches that follow
+//!     belong to this picture until the next whole one.
+//!   - `BinKind::Moved` (server → client): like `Patch`, but parts of the last
+//!     picture move first, e.g. when text scrolls (`SetQuality::moves`): between
+//!     the size and the count of the patches comes
+//!     `[u16 LE moves]` × `[u16 LE x][u16 LE y][u16 LE w][u16 LE h][i16 LE from_dy]`.
+//!     The area at x, y takes the pixels that were `from_dy` lower.
+//!   - `BinKind::Terminal` (both ways): `[0x07][u32 LE terminal id][bytes…]`,
+//!     what was typed or printed.
+//!
 //! All pointer coordinates are normalized (0..1) relative to the picture the
 //! phone shows (a monitor, all of them, or one window), so the client never
 //! needs to know the desktop resolution.
@@ -29,7 +42,10 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+/// What this version can do beyond version 1, so either side can be older.
+pub const FEATURES: &[&str] =
+    &["ask", "clipboard", "files", "media_keys", "moves", "region", "status", "system", "terminal", "tls", "watch"];
 pub const DEFAULT_PORT: u16 = 47800;
 /// mDNS service type the agent advertises on the LAN.
 pub const MDNS_SERVICE: &str = "_remotework._tcp.local.";
@@ -43,6 +59,9 @@ pub enum BinKind {
     Audio = 2,
     DesktopAudio = 3,
     Patch = 4,
+    Region = 5,
+    Moved = 6,
+    Terminal = 7,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +80,8 @@ pub enum ClientMsg {
     /// First message on a saved device: the token received when pairing.
     Auth {
         token: String,
-        /// `remote` (screen, input, sound) or `notify` (messages only, no media).
+        /// `remote` (screen, input, sound), `notify` (messages only) or `tools`
+        /// (terminals, clipboard, status; no picture).
         #[serde(default)]
         mode: SessionMode,
         /// Notify mode: replay stored messages newer than this id.
@@ -98,11 +118,68 @@ pub enum ClientMsg {
         /// it. Reached by sending fewer pictures. 0 = no limit.
         #[serde(default)]
         max_bytes_per_sec: u32,
+        /// The client understands `BinKind::Moved`.
+        #[serde(default)]
+        moves: bool,
     },
+    /// Send only this part of the view, in more detail; `None` = all of it.
+    SetRegion { region: Option<Region> },
     /// Pause / resume the video (e.g. app in background, to save data).
     SetStreaming { video: bool },
     Input { event: InputEvent },
     Ping { ts: u64 },
+    /// The answer to a `Notification` that has `ask`.
+    Answer { id: u64, text: String },
+    /// Answered with `ServerMsg::Clipboard`. With `copy`, what is selected on
+    /// the computer is copied first.
+    GetClipboard {
+        #[serde(default)]
+        copy: bool,
+    },
+    /// Puts text on the computer's clipboard, and pastes it when `paste` is set.
+    SetClipboard {
+        text: String,
+        #[serde(default)]
+        paste: bool,
+    },
+    /// Answered with `ServerMsg::Status`.
+    GetStatus,
+    System { action: SystemAction },
+    /// Send a message once the view stops changing for this long; `None` = stop.
+    Watch { seconds: Option<u32> },
+    ListTerminals,
+    /// Starts a terminal, or shows a running one again. What it printed so far
+    /// follows as `BinKind::Terminal`.
+    OpenTerminal {
+        #[serde(default)]
+        id: Option<u32>,
+        cols: u16,
+        rows: u16,
+    },
+    ResizeTerminal { id: u32, cols: u16, rows: u16 },
+    /// Stop receiving; the terminal keeps running.
+    LeaveTerminal { id: u32 },
+    /// Ends the terminal and what runs in it.
+    CloseTerminal { id: u32 },
+}
+
+/// A part of the view, normalized (0..1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Region {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemAction {
+    Lock,
+    ScreenOff,
+    Sleep,
+    Restart,
+    ShutDown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +205,47 @@ pub enum ServerMsg {
     DesktopAudio { sample_rate: u32, channels: u16 },
     /// Computer sound could not be started.
     DesktopAudioError { message: String },
+    /// Something the phone asked for did not work.
     Error { message: String },
+    /// A question was answered (here, or on another phone) or withdrawn (`None`).
+    Answered { id: u64, answer: Option<String> },
+    /// Questions still waiting, sent when a notify session starts.
+    OpenQuestions { ids: Vec<u64> },
+    /// `None` = nothing, or something other than text, was copied.
+    Clipboard { text: Option<String> },
+    Status(Status),
+    /// What `Watch` is looking at; `None` = nothing.
+    Watching { name: Option<String> },
+    Terminals { terminals: Vec<TerminalInfo> },
+    TerminalOpened { terminal: TerminalInfo },
+    TerminalClosed { id: u32 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalInfo {
+    pub id: u32,
+    /// What the running program calls itself, else the shell.
+    pub title: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// Seconds since it last printed something.
+    pub quiet: u64,
+}
+
+/// How the computer is doing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Status {
+    /// Percent of all cores.
+    pub cpu: f32,
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub disk_free: u64,
+    pub disk_total: u64,
+    /// Percent; `None` = no battery.
+    pub battery: Option<f32>,
+    pub charging: bool,
+    /// Seconds since it was started.
+    pub uptime: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,6 +254,7 @@ pub enum SessionMode {
     #[default]
     Remote,
     Notify,
+    Tools,
 }
 
 /// A message sent to the phone, e.g. "Task 3 finished".
@@ -152,6 +270,56 @@ pub struct Notification {
     pub tag: Option<String>,
     /// Unix time in milliseconds.
     pub ts: u64,
+    /// Set when a program on the computer waits for an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
+    /// A small JPEG, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A file on the computer the phone can download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileRef>,
+}
+
+/// How a question can be answered.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ask {
+    pub options: Vec<String>,
+    /// Any other text is fine too.
+    #[serde(default)]
+    pub text: bool,
+    /// Nobody waits for the answer anymore.
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileRef {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// One entry of `GET /api/files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileList {
+    pub path: String,
+    /// `None` at the top.
+    pub parent: Option<String>,
+    pub entries: Vec<FileEntry>,
+    /// Folders worth a shortcut: (name, path).
+    pub places: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +331,15 @@ pub struct DeviceInfo {
     /// Host name that reaches this computer from anywhere (`wss://host/ws`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_host: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Fingerprint of the certificate on the local network (half of its
+    /// SHA-256, hex), only told to paired phones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<String>,
+    /// Network card addresses, to wake the computer up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macs: Vec<String>,
 }
 
 /// Bytes on the wire of one connection, counted by the agent at the socket
@@ -282,6 +459,14 @@ pub enum NamedKey {
     Meta,
     /// A single character key, used with modifiers (ctrl+c → Char('c')).
     Char(char),
+    Insert,
+    PrintScreen,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    PlayPause,
+    NextTrack,
+    PreviousTrack,
 }
 
 #[cfg(test)]
@@ -305,6 +490,10 @@ mod tests {
         assert!(matches!(old, ClientMsg::SetQuality { patches: false, webp: false, max_bytes_per_sec: 0, .. }));
         let pick: ClientMsg = serde_json::from_str(r#"{"t":"select_window","id":7}"#).unwrap();
         assert!(matches!(pick, ClientMsg::SelectWindow { id: 7 }));
+        let ask: ClientMsg = serde_json::from_str(r#"{"t":"set_region","region":null}"#).unwrap();
+        assert!(matches!(ask, ClientMsg::SetRegion { region: None }));
+        let old: Notification = serde_json::from_str(r#"{"id":1,"title":"x","ts":2}"#).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"id":1,"title":"x","body":"","ts":2}"#);
         let t = ServerMsg::Traffic(TrafficInfo { sent: 5, received: 1, sent_per_sec: 2, received_per_sec: 0, seconds: 3 });
         assert_eq!(
             serde_json::to_string(&t).unwrap(),

@@ -186,6 +186,20 @@ fn named_key(k: &NamedKey) -> Key {
             _ => Key::F12,
         },
         NamedKey::Meta => Key::Meta,
+        #[cfg(not(target_os = "macos"))]
+        NamedKey::Insert => Key::Insert,
+        #[cfg(target_os = "macos")]
+        NamedKey::Insert => Key::Help, // the same place on a Mac keyboard
+        #[cfg(not(target_os = "macos"))]
+        NamedKey::PrintScreen => Key::PrintScr,
+        #[cfg(target_os = "macos")]
+        NamedKey::PrintScreen => Key::F13,
+        NamedKey::VolumeUp => Key::VolumeUp,
+        NamedKey::VolumeDown => Key::VolumeDown,
+        NamedKey::Mute => Key::VolumeMute,
+        NamedKey::PlayPause => Key::MediaPlayPause,
+        NamedKey::NextTrack => Key::MediaNextTrack,
+        NamedKey::PreviousTrack => Key::MediaPrevTrack,
         NamedKey::Char(c) => Key::Unicode(c.to_ascii_lowercase()),
     }
 }

@@ -2,7 +2,9 @@
 //! port or the computer name changes.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mdns_sd::ServiceDaemon;
 use tokio::runtime::Runtime;
@@ -29,6 +31,8 @@ pub struct Controller {
     pub checks: Mutex<Vec<Check>>,
     remote: Mutex<Option<Remote>>,
     remote_status: Arc<Mutex<TunnelStatus>>,
+    /// The user wants to end the program, not only close the window.
+    pub quit: AtomicBool,
 }
 
 /// The internet tunnel and the loopback server behind it.
@@ -54,6 +58,7 @@ impl Controller {
             checks: Mutex::new(Vec::new()),
             remote: Mutex::new(None),
             remote_status: Arc::new(Mutex::new(TunnelStatus::Off)),
+            quit: AtomicBool::new(false),
         })
     }
 
@@ -92,10 +97,11 @@ impl Controller {
             }
         };
 
+        let tls = self.state.tls.get().map(|t| t.acceptor.clone());
         let app = crate::server::router(self.state.clone(), port)
             .into_make_service_with_connect_info::<Conn>();
         let handle = self.rt.spawn(async move {
-            if let Err(e) = axum::serve(CountingListener(listener), app).await {
+            if let Err(e) = axum::serve(CountingListener::new(listener, tls), app).await {
                 tracing::error!("server stopped: {e}");
             }
         });
@@ -216,7 +222,7 @@ impl Controller {
         };
         let app = crate::server::internet_router(self.state.clone()).into_make_service_with_connect_info::<Conn>();
         let server = self.rt.spawn(async move {
-            if let Err(e) = axum::serve(CountingListener(listener), app).await {
+            if let Err(e) = axum::serve(CountingListener::new(listener, None), app).await {
                 tracing::error!("internet server stopped: {e}");
             }
         });
@@ -245,9 +251,36 @@ impl Controller {
         *remote = Some(Remote { server, _tunnel: tunnel });
     }
 
+    // ------------------------------------------------------------ program
+
+    /// Whether to go on without a window.
+    pub fn keep_running(&self) -> bool {
+        !self.quit.load(Ordering::Relaxed) && self.state.config.lock().unwrap().background.unwrap_or(true)
+    }
+
+    /// Keeps the computer from falling asleep while something is going on.
+    pub fn keep_awake(self: &Arc<Self>) {
+        let ctl = Arc::downgrade(self);
+        // One thread for all of it: on Windows the wish belongs to a thread.
+        let look = move || {
+            let mut awake: Option<(&str, crate::awake::Awake)> = None;
+            while let Some(ctl) = ctl.upgrade() {
+                let why = ctl.state.busy_with();
+                drop(ctl);
+                if why != awake.as_ref().map(|(w, _)| *w) {
+                    drop(awake.take()); // first: on Windows it ends every wish of this thread
+                    awake = why.map(|w| (w, crate::awake::Awake::start(w)));
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        };
+        let _ = std::thread::Builder::new().name("awake".into()).spawn(look);
+    }
+
     /// Before the program exits: closes the tunnel and saves the data usage.
     pub fn shutdown(&self) {
         *self.remote.lock().unwrap() = None;
+        self.state.terminals.close_all();
         self.state.save_usage();
     }
 

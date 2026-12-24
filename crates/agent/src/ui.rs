@@ -6,13 +6,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Ui, Vec2,
+    TextEdit, Ui, Vec2, ViewportCommand,
 };
 use qrcode::QrCode;
 
+use crate::claude_code;
 use crate::controller::{Controller, ServerStatus};
 use crate::diagnostics::{self, Fix, Level};
-use crate::state::is_valid_pin;
+use crate::state::{is_valid_pin, NewMessage};
 use crate::tunnel::{self, Problem, Provider, TunnelStatus};
 use protocol::human_bytes as human;
 
@@ -26,12 +27,18 @@ const BAD: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x5C);
 const DIM: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xAC);
 const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xEF);
 
+/// 192×192 PNG, the same as the phone app's.
+pub const ICON: &[u8] = include_bytes!("../../../mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png");
+
 const CHECK_INTERVAL: Duration = Duration::from_secs(6);
 
 pub fn run(ctl: Arc<Controller>) -> anyhow::Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(ICON).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Remote Work")
+            .with_app_id("remote-work")
+            .with_icon(icon)
             .with_inner_size([500.0, 820.0])
             .with_min_inner_size([420.0, 520.0]),
         ..Default::default()
@@ -67,13 +74,37 @@ struct AgentApp {
     message_edit: String,
     token_edit: String,
     domain_edit: String,
+    /// Asks what closing the window means.
+    closing: bool,
+    /// Looked up together with the checks: these read files.
+    autostart: bool,
+    claude: Option<bool>,
+    raise: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AgentApp {
+    fn drop(&mut self) {
+        self.raise.abort();
+    }
 }
 
 impl AgentApp {
     fn new(cc: &eframe::CreationContext<'_>, ctl: Arc<Controller>) -> Self {
         style(&cc.egui_ctx);
         let cfg = ctl.state.config.lock().unwrap().clone();
+        let (mut wanted, ctx) = (ctl.state.show_window.subscribe(), cc.egui_ctx.clone());
+        let raise = ctl.rt.spawn(async move {
+            while wanted.changed().await.is_ok() {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        });
         Self {
+            closing: false,
+            autostart: false,
+            claude: None,
+            raise,
             name_edit: cfg.name.clone(),
             port_edit: cfg.port.to_string(),
             pin_fixed: cfg.fixed_pin.is_some(),
@@ -103,6 +134,7 @@ impl AgentApp {
             return;
         }
         self.last_check = Some(Instant::now());
+        self.look_up();
         let (ctl, checking, ctx) = (self.ctl.clone(), self.checking.clone(), ctx.clone());
         std::thread::spawn(move || {
             let checks = diagnostics::run(&ctl);
@@ -110,6 +142,68 @@ impl AgentApp {
             checking.store(false, Ordering::Release);
             ctx.request_repaint();
         });
+    }
+
+    fn look_up(&mut self) {
+        self.autostart = crate::autostart::enabled();
+        self.claude = claude_code::found().then(claude_code::connected);
+    }
+
+    fn change_config(&self, change: impl FnOnce(&mut crate::config::Config)) {
+        let mut cfg = self.ctl.state.config.lock().unwrap();
+        change(&mut cfg);
+        if let Err(e) = cfg.save() {
+            drop(cfg);
+            self.toast(format!("Could not save: {e}"), false);
+        }
+    }
+
+    fn quit(&self, ctx: &egui::Context) {
+        self.ctl.quit.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// The first time, closing the window asks what it should mean.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        let background = self.ctl.state.config.lock().unwrap().background;
+        if ctx.input(|i| i.viewport().close_requested()) && !self.ctl.quit.load(Ordering::Relaxed) {
+            if background.is_none() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.closing = true;
+            } else if cfg!(target_os = "macos") && background == Some(true) {
+                // There a program can't open a window again after its last one closed.
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+        }
+        if !self.closing {
+            return;
+        }
+        let mut choice = None;
+        let shown = egui::Modal::new(egui::Id::unique("closing")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            section_title(ui, "Keep running without the window?");
+            let text = "Your phone can then still connect, and get messages. Open Remote Work again to see this window.";
+            ui.label(RichText::new(text).color(DIM));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_button("Keep running")).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Quit").clicked() {
+                    choice = Some(false);
+                }
+            });
+            ui.label(RichText::new("You can change this under Settings.").small().color(DIM));
+        });
+        if shown.should_close() {
+            self.closing = false;
+        }
+        if let Some(keep) = choice {
+            self.closing = false;
+            self.change_config(|c| c.background = Some(keep));
+            if keep { ctx.send_viewport_cmd(ViewportCommand::Close) } else { self.quit(ctx) }
+        }
     }
 
     fn apply_fix(&mut self, fix: Fix, ctx: &egui::Context) {
@@ -522,7 +616,12 @@ impl AgentApp {
                             RichText::new(format!(
                                 "{}{} · {}",
                                 s.peer,
-                                if s.internet { " (internet)" } else { "" },
+                                match (s.internet, s.encrypted) {
+                                    (true, _) => " (internet)",
+                                    (_, true) => " (encrypted)",
+                                    // The app is older than this program.
+                                    _ => " (not encrypted: update the app)",
+                                },
                                 diagnostics::ago(s.since)
                             ))
                             .color(DIM),
@@ -691,17 +790,20 @@ impl AgentApp {
                 let enter = send.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ready = !self.message_edit.trim().is_empty();
                 if (ui.add_enabled(ready, primary_button("Send")).clicked() || (enter && ready)) && ready {
-                    let (_, n) = self.ctl.state.notify(self.message_edit.trim(), "", None);
+                    let title = self.message_edit.trim().to_string();
+                    let (_, n) = self.ctl.state.send_message(NewMessage { title, ..Default::default() });
                     self.message_edit.clear();
                     self.toast(if n == 0 { "Saved; will be delivered when a phone connects".to_string() } else { format!("Sent to {n} phone(s)") }, true);
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("From a terminal, a script or an AI agent (the second tells you when a command finishes):").small().color(DIM));
+            ui.label(RichText::new("From a terminal, a script or an AI agent: send a message, wait for an answer, or hear when a command finishes.").small().color(DIM));
             Frame::new().fill(BG).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.label(RichText::new("rw notify \"Task 1 done\" \"Details here\"").monospace().color(TEXT));
+                ui.label(RichText::new("rw ask \"Deploy now?\" -o Yes -o Later").monospace().color(TEXT));
                 ui.label(RichText::new("rw run -- npm run build").monospace().color(TEXT));
             });
+            self.claude_row(ui);
 
             let recent = self.ctl.state.recent_notifications(5);
             if !recent.is_empty() {
@@ -723,11 +825,100 @@ impl AgentApp {
         });
     }
 
+    fn claude_row(&mut self, ui: &mut Ui) {
+        let Some(connected) = self.claude else { return };
+        let Some(rw) = crate::installer::shipped_rw() else { return };
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            dot(ui, if connected { OK } else { DIM });
+            ui.label(RichText::new("Claude Code").strong().color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = if connected { egui::Button::new("Disconnect") } else { primary_button("Connect") };
+                if ui.add(button).clicked() {
+                    match claude_code::connect((!connected).then_some(rw.as_path())) {
+                        Ok(_) if connected => self.toast("Claude Code no longer asks on your phone", true),
+                        Ok(_) => self.toast("Connected. Claude Code sessions that are open may need a restart.", true),
+                        Err(e) => self.toast(e, false),
+                    }
+                    self.look_up();
+                }
+            });
+        });
+        let text = "While you are away from this computer, it asks for permission on your phone, and tells you when it is done.";
+        ui.add(egui::Label::new(RichText::new(text).small().color(DIM)).wrap());
+    }
+
+    /// What phones do here besides showing the screen.
+    fn activity_card(&mut self, ui: &mut Ui) {
+        let state = self.ctl.state.clone();
+        let terminals = state.terminals.list();
+        let watching = state.watch.lock().unwrap().as_ref().map(|w| w.name.clone());
+        let upload = state.last_upload.lock().unwrap().clone();
+        if terminals.is_empty() && watching.is_none() && upload.is_none() {
+            return;
+        }
+        card(ui, |ui| {
+            section_title(ui, "Used by the phone");
+            for t in &terminals {
+                ui.horizontal(|ui| {
+                    dot(ui, OK);
+                    ui.label(RichText::new(format!("Terminal {}", t.id)).strong().color(TEXT));
+                    ui.add(egui::Label::new(RichText::new(&t.title).color(DIM)).truncate());
+                });
+            }
+            if !terminals.is_empty() && cfg!(unix) {
+                ui.label(RichText::new("Continue here with: rw term --join").small().color(DIM));
+            }
+            if let Some(name) = watching {
+                ui.horizontal(|ui| {
+                    dot(ui, WARN);
+                    ui.add(egui::Label::new(RichText::new(format!("Watching {name}")).color(TEXT)).truncate());
+                    if ui.small_button("Stop").clicked() {
+                        *state.watch.lock().unwrap() = None;
+                    }
+                });
+            }
+            if let Some(path) = upload {
+                ui.horizontal(|ui| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    ui.label(RichText::new("Received").color(DIM));
+                    ui.add(egui::Label::new(RichText::new(name).color(TEXT)).truncate());
+                    if ui.small_button("Show folder").clicked() {
+                        open_path(path.parent().unwrap_or(&path));
+                    }
+                });
+            }
+        });
+    }
+
+    fn running_settings(&mut self, ui: &mut Ui, cfg: &crate::config::Config) {
+        ui.label(RichText::new("Running").color(DIM));
+        let mut start = self.autostart;
+        if ui.checkbox(&mut start, "Start together with this computer").changed() {
+            match crate::autostart::set(start) {
+                Ok(()) => self.autostart = start,
+                Err(e) => self.toast(format!("Could not change it: {e}"), false),
+            }
+        }
+        let mut background = cfg.background.unwrap_or(true);
+        if ui.checkbox(&mut background, "Keep running when this window is closed").changed() {
+            self.change_config(|c| c.background = Some(background));
+        }
+        let mut awake = cfg.stay_awake;
+        if ui.checkbox(&mut awake, "Never let this computer fall asleep").changed() {
+            self.change_config(|c| c.stay_awake = awake);
+        }
+        let text = "Without this it stays awake only while a phone is connected or something is running for it.";
+        ui.add(egui::Label::new(RichText::new(text).small().color(DIM)).wrap());
+        ui.add_space(12.0);
+    }
+
     fn settings_card(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         card(ui, |ui| {
             section_title(ui, "Settings");
             let cfg = self.ctl.state.config.lock().unwrap().clone();
+            self.running_settings(ui, &cfg);
 
             // Name
             ui.label(RichText::new("Computer name").color(DIM));
@@ -852,12 +1043,15 @@ impl AgentApp {
 impl eframe::App for AgentApp {
     // Quitting from the macOS menu ends the process without returning to `main`.
     fn on_exit(&mut self) {
-        self.ctl.shutdown();
+        if cfg!(target_os = "macos") {
+            self.ctl.shutdown();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.run_checks(&ctx, false);
+        self.handle_close(&ctx);
         // Keep session list, PIN and checks fresh.
         let live_mic = !self.ctl.state.mics.lock().unwrap().is_empty();
         ctx.request_repaint_after(Duration::from_millis(if live_mic { 60 } else { 1000 }));
@@ -872,16 +1066,25 @@ impl eframe::App for AgentApp {
                     self.remote_card(ui);
                     self.checks_card(ui);
                     self.devices_card(ui);
+                    self.activity_card(ui);
                     self.usage_card(ui);
                     self.mic_card(ui);
                     self.messages_card(ui);
                     self.settings_card(ui);
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Remote access works while this window is open.")
-                            .small()
-                            .color(DIM),
-                    );
+                    ui.horizontal(|ui| {
+                        let after = if self.ctl.keep_running() {
+                            "Phones can connect even when this window is closed."
+                        } else {
+                            "Phones can connect while this window is open."
+                        };
+                        ui.label(RichText::new(after).small().color(DIM));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Quit").clicked() {
+                                self.quit(&ctx);
+                            }
+                        });
+                    });
                 });
             });
     }

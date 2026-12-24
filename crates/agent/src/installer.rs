@@ -194,7 +194,7 @@ pub enum RwState {
     NotShipped,
 }
 
-fn shipped_rw() -> Option<PathBuf> {
+pub fn shipped_rw() -> Option<PathBuf> {
     let p = std::env::current_exe().ok()?.with_file_name(exe_name("rw"));
     p.is_file().then_some(p)
 }

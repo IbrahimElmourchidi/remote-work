@@ -21,12 +21,14 @@ use protocol::TrafficInfo;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
 
 /// The shown speed is the average over this window.
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 
 /// Live byte counters of one connection.
-#[derive(Debug)]
 pub struct Traffic {
     sent: AtomicU64,
     received: AtomicU64,
@@ -35,6 +37,8 @@ pub struct Traffic {
     samples: Mutex<VecDeque<(Instant, u64, u64)>>,
     /// (sent, received) already added to the month by `take_new`.
     logged: Mutex<(u64, u64)>,
+    /// Called when the connection is closed.
+    closed: Mutex<Option<Box<dyn FnOnce(&Traffic) + Send>>>,
 }
 
 impl Traffic {
@@ -46,7 +50,13 @@ impl Traffic {
             since,
             samples: Mutex::new(VecDeque::from([(since, 0, 0)])),
             logged: Mutex::new((0, 0)),
+            closed: Mutex::new(None),
         })
+    }
+
+    /// For connections without a session, e.g. file transfers.
+    pub fn when_closed(&self, f: impl FnOnce(&Traffic) + Send + 'static) {
+        *self.closed.lock().unwrap() = Some(Box::new(f));
     }
 
     /// Bytes (sent, received) since the last call.
@@ -89,12 +99,64 @@ impl Traffic {
 
 // ---------------------------------------------------------------- counting listener
 
-/// A TCP listener whose connections count their bytes.
-pub struct CountingListener(pub TcpListener);
+/// A TCP listener whose connections count their bytes. On the local network it
+/// takes encrypted and plain connections on the same port: older phone apps
+/// don't know about encryption.
+pub struct CountingListener {
+    tcp: TcpListener,
+    tls: Option<TlsAcceptor>,
+    /// Connections that are still saying hello.
+    pending: JoinSet<Option<(PhoneStream, SocketAddr)>>,
+}
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING: usize = 200;
+
+impl CountingListener {
+    pub fn new(tcp: TcpListener, tls: Option<TlsAcceptor>) -> Self {
+        Self { tcp, tls, pending: JoinSet::new() }
+    }
+}
+
+async fn hello(tcp: TcpStream, addr: SocketAddr, tls: TlsAcceptor) -> Option<(PhoneStream, SocketAddr)> {
+    // Input, pings and sound are small messages: don't let Nagle hold them back.
+    let _ = tcp.set_nodelay(true);
+    let mut first = [0u8; 1];
+    let encrypted = tcp.peek(&mut first).await.ok()? == 1 && first[0] == 0x16; // a TLS handshake
+    let counted = CountedStream { inner: tcp, traffic: Traffic::new() };
+    let stream = if encrypted {
+        PhoneStream::Encrypted(Box::new(tls.accept(counted).await.ok()?))
+    } else {
+        PhoneStream::Plain(counted)
+    };
+    Some((stream, addr))
+}
+
+pub enum PhoneStream {
+    Plain(CountedStream),
+    Encrypted(Box<TlsStream<CountedStream>>),
+}
+
+impl PhoneStream {
+    fn traffic(&self) -> &Arc<Traffic> {
+        match self {
+            Self::Plain(s) => &s.traffic,
+            Self::Encrypted(s) => &s.get_ref().0.traffic,
+        }
+    }
+}
 
 pub struct CountedStream {
     inner: TcpStream,
     traffic: Arc<Traffic>,
+}
+
+impl Drop for CountedStream {
+    fn drop(&mut self) {
+        if let Some(f) = self.traffic.closed.lock().unwrap().take() {
+            f(&self.traffic);
+        }
+    }
 }
 
 /// What handlers get through `ConnectInfo`.
@@ -102,27 +164,96 @@ pub struct CountedStream {
 pub struct Conn {
     pub peer: SocketAddr,
     pub traffic: Arc<Traffic>,
+    pub encrypted: bool,
 }
 
 impl Listener for CountingListener {
-    type Io = CountedStream;
+    type Io = PhoneStream;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (inner, addr) = Listener::accept(&mut self.0).await;
-        // Input, pings and sound are small messages: don't let Nagle hold them back.
-        let _ = inner.set_nodelay(true);
-        (CountedStream { inner, traffic: Traffic::new() }, addr)
+        loop {
+            tokio::select! {
+                (tcp, addr) = Listener::accept(&mut self.tcp) => {
+                    let Some(tls) = &self.tls else {
+                        let _ = tcp.set_nodelay(true);
+                        return (PhoneStream::Plain(CountedStream { inner: tcp, traffic: Traffic::new() }), addr);
+                    };
+                    // Not one after the other: a silent connection would stop everyone.
+                    if self.pending.len() < MAX_PENDING {
+                        let hello = tokio::time::timeout(HELLO_TIMEOUT, hello(tcp, addr, tls.clone()));
+                        self.pending.spawn(async { hello.await.ok().flatten() });
+                    }
+                }
+                Some(done) = self.pending.join_next() => {
+                    if let Ok(Some(ready)) = done {
+                        return ready;
+                    }
+                }
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.0.local_addr()
+        self.tcp.local_addr()
     }
 }
 
 impl Connected<IncomingStream<'_, CountingListener>> for Conn {
     fn connect_info(s: IncomingStream<'_, CountingListener>) -> Self {
-        Conn { peer: *s.remote_addr(), traffic: s.io().traffic.clone() }
+        let encrypted = matches!(s.io(), PhoneStream::Encrypted(_));
+        Conn { peer: *s.remote_addr(), traffic: s.io().traffic().clone(), encrypted }
+    }
+}
+
+/// Calls the same method on whichever stream it is.
+macro_rules! either {
+    ($self:ident, $s:ident => $call:expr) => {
+        match $self.get_mut() {
+            PhoneStream::Plain($s) => {
+                let $s = Pin::new($s);
+                $call
+            }
+            PhoneStream::Encrypted($s) => {
+                let $s = Pin::new($s.as_mut());
+                $call
+            }
+        }
+    };
+}
+
+impl AsyncRead for PhoneStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        either!(self, s => s.poll_read(cx, buf))
+    }
+}
+
+impl AsyncWrite for PhoneStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        either!(self, s => s.poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        either!(self, s => s.poll_write_vectored(cx, bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::Encrypted(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        either!(self, s => s.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        either!(self, s => s.poll_shutdown(cx))
     }
 }
 
@@ -274,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn counts_exactly_what_crosses_the_socket() {
-        let mut l = CountingListener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let mut l = CountingListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap(), None);
         let addr = Listener::local_addr(&l).unwrap();
         let client = tokio::spawn(async move {
             let mut c = TcpStream::connect(addr).await.unwrap();
@@ -287,10 +418,57 @@ mod tests {
         s.read_exact(&mut buf).await.unwrap();
         s.write_all(&vec![1u8; 300_000]).await.unwrap();
         client.await.unwrap();
-        let i = s.traffic.info();
+        let traffic = s.traffic().clone();
+        let i = traffic.info();
         assert_eq!((i.sent, i.received), (300_000, 12_345));
-        assert_eq!(s.traffic.take_new(), (300_000, 12_345));
-        assert_eq!(s.traffic.take_new(), (0, 0));
+        assert_eq!(traffic.take_new(), (300_000, 12_345));
+        assert_eq!(traffic.take_new(), (0, 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        traffic.when_closed(move |t| tx.send(t.info().sent).unwrap());
+        assert!(rx.try_recv().is_err());
+        drop(s);
+        assert_eq!(rx.try_recv(), Ok(300_000));
+    }
+
+    #[tokio::test]
+    async fn encrypted_and_plain_on_one_port() {
+        let dir = std::env::temp_dir().join(format!("rw-listen-{}", std::process::id()));
+        let id = crate::tls::load_or_create(&dir).unwrap();
+        let mut l = CountingListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap(), Some(id.acceptor));
+        let addr = Listener::local_addr(&l).unwrap();
+        // Says nothing: must not keep the others waiting.
+        let _silent = TcpStream::connect(addr).await.unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(std::fs::read(dir.join("tls-cert.der")).unwrap().into()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = "remote-work.local".try_into().unwrap();
+            let mut c = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await.unwrap();
+            c.write_all(b"secret").await.unwrap();
+            let mut plain = TcpStream::connect(addr).await.unwrap();
+            plain.write_all(b"opened").await.unwrap();
+            c.read_u8().await.unwrap();
+        });
+        for (expect, encrypted) in [(b"secret", true), (b"opened", false)] {
+            let (mut s, _) = l.accept().await;
+            let mut buf = [0; 6];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!((&buf, matches!(s, PhoneStream::Encrypted(_))), (expect, encrypted));
+            if encrypted {
+                assert!(s.traffic().info().received > 6, "counts what is really sent");
+                s.write_all(b"!").await.unwrap();
+                s.flush().await.unwrap();
+                tokio::spawn(async move { tokio::time::sleep(Duration::from_secs(2)).await; drop(s) });
+            }
+        }
+        client.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

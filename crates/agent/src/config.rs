@@ -56,6 +56,13 @@ pub struct Config {
     /// tunnel is reconnecting.
     #[serde(default)]
     pub public_host: Option<String>,
+    /// Keep working after the window is closed. `None` = ask the next time.
+    #[serde(default)]
+    pub background: Option<bool>,
+    /// Don't let the computer fall asleep while this program runs, not only
+    /// while a phone is connected.
+    #[serde(default)]
+    pub stay_awake: bool,
 }
 
 fn default_true() -> bool {
@@ -96,6 +103,8 @@ impl Config {
             ngrok_authtoken: None,
             ngrok_domain: None,
             public_host: None,
+            background: None,
+            stay_awake: false,
         };
         cfg.save()?;
         Ok(cfg)
@@ -148,7 +157,7 @@ pub fn sha256_hex(s: &str) -> String {
     to_hex(&Sha256::digest(s.as_bytes()))
 }
 
-fn to_hex(b: &[u8]) -> String {
+pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -161,6 +170,20 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A secret in a file only this user can read. Programs that show it, like
+/// `rw`, were started by the same user.
+pub fn local_key() -> anyhow::Result<String> {
+    let path = Config::path()?.with_file_name("local.key");
+    if let Ok(key) = std::fs::read_to_string(&path)
+        && key.len() == 64
+    {
+        return Ok(key);
+    }
+    let key = random_hex(32);
+    write_private(&path, key.as_bytes())?;
+    Ok(key)
 }
 
 /// Writes a file only this user can read (the ngrok token, messages).

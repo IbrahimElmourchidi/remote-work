@@ -4,9 +4,10 @@
 //! menus and dialogs (separate windows for the system) are in the picture too.
 //! When another program covers it, only the window's own content is captured.
 
-use protocol::WindowInfo;
+use protocol::{Region, WindowInfo};
 
 use crate::input::Rect;
+use crate::screen::Raw;
 
 pub use imp::Windows;
 
@@ -20,15 +21,29 @@ pub enum Lost {
     Failed(String),
 }
 
-fn intersects(a: Rect, b: Rect) -> bool {
+pub fn intersects(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w as i32 && b.x < a.x + a.w as i32 && a.y < b.y + b.h as i32 && b.y < a.y + a.h as i32
 }
 
-fn contains(outer: Rect, r: Rect) -> bool {
+pub fn contains(outer: Rect, r: Rect) -> bool {
     r.x >= outer.x
         && r.y >= outer.y
         && r.x + r.w as i32 <= outer.x + outer.w as i32
         && r.y + r.h as i32 <= outer.y + outer.h as i32
+}
+
+/// The pixels of an area that a part of it covers.
+pub fn part_of(area: Rect, region: Option<Region>) -> Rect {
+    let Some(r) = region else { return area };
+    const SMALLEST: f32 = 64.0;
+    let cut = |from: f32, size: f32, all: u32| {
+        let all_px = all as f32;
+        let start = (from.clamp(0.0, 1.0) * all_px).floor().min((all_px - SMALLEST).max(0.0));
+        let end = ((from + size).clamp(0.0, 1.0) * all_px).ceil().max(start + SMALLEST).min(all_px);
+        (start as i32, (end - start).max(1.0) as u32)
+    };
+    let ((x, w), (y, h)) = (cut(r.x, r.w, area.w), cut(r.y, r.h, area.h));
+    Rect { x: area.x + x, y: area.y + y, w, h }
 }
 
 /// Too small to be worth showing (helper windows of some programs).
@@ -38,17 +53,18 @@ const MIN_SIZE: u32 = 40;
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
 
     use x11rb::connection::Connection;
     use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
+        Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, Window,
     };
     use x11rb::rust_connection::{ReplyError, RustConnection};
 
     use super::*;
+    use crate::screen::x11::Grabber;
 
     x11rb::atom_manager! {
         Atoms: AtomsCookie {
@@ -80,6 +96,7 @@ mod imp {
         /// the server is told to keep it.
         composited: bool,
         kept: Cell<Option<Window>>,
+        grabber: RefCell<Grabber>,
     }
 
     type XResult<T> = Result<T, ReplyError>;
@@ -96,7 +113,7 @@ mod imp {
             })()
             .unwrap_or(false);
             let screen = Rect { x: 0, y: 0, w: w.into(), h: h.into() };
-            Ok(Self { conn, root, screen, atoms, composited, kept: Cell::new(None) })
+            Ok(Self { conn, root, screen, atoms, composited, kept: Cell::new(None), grabber: RefCell::default() })
         }
 
         pub fn list(&self) -> Result<Vec<WindowInfo>, String> {
@@ -105,7 +122,9 @@ mod imp {
             Ok(all.into_iter().rev().filter_map(|w| self.info(w).ok().flatten()).collect())
         }
 
-        pub fn capture(&self, id: u32) -> Result<(image::RgbaImage, Rect), Lost> {
+        /// Reads the window, or a part of it, into `out`. Returns where the
+        /// whole window is.
+        pub fn capture(&self, id: u32, part: Option<Region>, out: &mut Raw) -> Result<Rect, Lost> {
             let attrs = match self.conn.get_window_attributes(id).map(|c| c.reply()) {
                 Ok(Ok(a)) => a,
                 Ok(Err(ReplyError::X11Error(_))) => return Err(Lost::Gone),
@@ -116,7 +135,12 @@ mod imp {
                 return Err(Lost::Hidden);
             }
             self.keep_content(id);
-            self.grab(id).map_err(|e| Lost::Failed(e.to_string()))?.ok_or(Lost::Hidden)
+            let r = self.rect(id).map_err(|e| Lost::Failed(e.to_string()))?;
+            if r.w == 0 || r.h == 0 {
+                return Err(Lost::Hidden);
+            }
+            self.grab(id, r, part, out).map_err(|e| Lost::Failed(e.to_string()))?;
+            Ok(r)
         }
 
         /// Makes the window ready for input: in front, and with the keyboard.
@@ -196,35 +220,15 @@ mod imp {
             }))
         }
 
-        fn grab(&self, id: Window) -> XResult<Option<(image::RgbaImage, Rect)>> {
-            let r = self.rect(id)?;
-            if r.w == 0 || r.h == 0 {
-                return Ok(None);
-            }
+        fn grab(&self, id: Window, r: Rect, part: Option<Region>, out: &mut Raw) -> anyhow::Result<()> {
+            let wanted = part_of(r, part);
+            let mut grabber = self.grabber.borrow_mut();
             // Windows partly outside the desktop can't be read from the screen.
-            let img = if contains(self.screen, r) && !self.covered(id, r)? {
-                self.image(self.root, r)?
-            } else {
-                let client = self.client_rect(id)?;
-                self.image(id, Rect { x: r.x - client.x, y: r.y - client.y, ..r })?
-            };
-            Ok(img.map(|i| (i, r)))
-        }
-
-        fn image(&self, drawable: Window, r: Rect) -> XResult<Option<image::RgbaImage>> {
-            let reply = self
-                .conn
-                .get_image(ImageFormat::Z_PIXMAP, drawable, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0)?
-                .reply()?;
-            let mut px = reply.data;
-            if px.len() != (r.w * r.h * 4) as usize || self.conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
-                return Ok(None); // not the 32 bits per pixel every desktop uses today
+            if contains(self.screen, r) && !self.covered(id, r)? {
+                return grabber.grab(&self.conn, self.root, wanted, out);
             }
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2); // BGRX → RGBA
-                p[3] = 255;
-            }
-            Ok(image::RgbaImage::from_raw(r.w, r.h, px))
+            let client = self.client_rect(id)?;
+            grabber.grab(&self.conn, id, Rect { x: wanted.x - client.x, y: wanted.y - client.y, ..wanted }, out)
         }
 
         fn keep_content(&self, id: Window) {
@@ -390,7 +394,7 @@ mod imp {
             Ok(all.iter().filter_map(info).collect())
         }
 
-        pub fn capture(&self, id: u32) -> Result<(image::RgbaImage, Rect), Lost> {
+        pub fn capture(&self, id: u32, part: Option<Region>, out: &mut Raw) -> Result<Rect, Lost> {
             let failed = |e: xcap::XCapError| Lost::Failed(e.to_string());
             let all = Window::all().map_err(failed)?; // front to back
             let i = all.iter().position(|w| w.id().is_ok_and(|i| i == id)).ok_or(Lost::Gone)?;
@@ -406,10 +410,15 @@ mod imp {
             let covered = all[..i].iter().any(|o| {
                 o.pid().ok() != pid && !o.is_minimized().unwrap_or(false) && rect(o).is_ok_and(|o| intersects(o, r))
             });
-            if !covered && let Some(img) = screen_area(r) {
-                return Ok((img, r));
-            }
-            Ok((w.capture_image().map_err(failed)?, r))
+            let img = match if covered { None } else { screen_area(r) } {
+                Some(img) => img,
+                None => w.capture_image().map_err(failed)?,
+            };
+            // The picture may have more pixels than the window has points.
+            let (w, h) = img.dimensions();
+            *out = Raw::from_rgba(img);
+            out.crop(part_of(Rect { x: 0, y: 0, w, h }, part));
+            Ok(r)
         }
 
         /// See the Linux version. Here the click position can't be checked.
@@ -557,6 +566,18 @@ mod tests {
         assert!(!contains(r(0, 0, 1920, 1080), r(-5, 0, 100, 100)));
     }
 
+    #[test]
+    fn parts_stay_inside() {
+        let area = Rect { x: 100, y: 50, w: 1000, h: 500 };
+        let part = |x, y, w, h| part_of(area, Some(Region { x, y, w, h }));
+        assert_eq!(part_of(area, None), area);
+        assert_eq!(part(0.5, 0.5, 0.25, 0.5), Rect { x: 600, y: 300, w: 250, h: 250 });
+        for r in [part(0.99, 0.99, 0.5, 0.5), part(-3.0, 2.0, 0.0, 0.0), part(0.0, 0.0, 9.0, 9.0)] {
+            assert!(contains(area, r) && r.w >= 64 && r.h >= 64, "{r:?}");
+        }
+        assert_eq!(part_of(Rect { w: 40, ..area }, Some(Region { x: 0.5, y: 0.0, w: 0.1, h: 1.0 })).w, 40);
+    }
+
     /// Reads every window of the real desktop without touching it:
     /// `cargo test --release desktop_windows -- --ignored --nocapture`
     #[test]
@@ -565,12 +586,13 @@ mod tests {
         let windows = Windows::connect().unwrap();
         for w in windows.list().unwrap() {
             let t = std::time::Instant::now();
-            let got = windows.capture(w.id);
+            let mut raw = Raw::default();
+            let got = windows.capture(w.id, None, &mut raw);
             let ms = t.elapsed().as_millis();
             match got {
-                Ok((img, r)) => {
+                Ok(r) => {
                     // One flat color would mean that the content was lost.
-                    let colors: std::collections::HashSet<_> = img.pixels().step_by(997).collect();
+                    let colors: std::collections::HashSet<_> = raw.px.as_chunks::<4>().0.iter().step_by(997).collect();
                     println!("{} {}x{} at {},{}: {} colors, {ms} ms", w.app, r.w, r.h, r.x, r.y, colors.len());
                 }
                 Err(e) => println!("{}: {e:?}, minimized: {}, {ms} ms", w.app, w.minimized),
