@@ -10,7 +10,47 @@
 /// then not at all: it would cost 0.7 GB per hour.
 const SILENCE_MS: u32 = 200;
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 pub use imp::{availability, DesktopAudio};
+
+/// macOS asks at the computer whether its sound may be recorded, and starting
+/// takes until somebody answers. Whoever is on the phone is not there, so neither
+/// they nor the rest of the program may wait for it.
+const PATIENCE: Duration = Duration::from_secs(4);
+const NOT_YET: &str = if cfg!(target_os = "macos") {
+    "The Mac asks on its screen whether Remote Work may record its sound. Allow it there, then turn the sound on again."
+} else {
+    "The computer's sound did not start. Try again."
+};
+
+pub async fn start(out: tokio::sync::mpsc::Sender<Vec<u8>>) -> Result<DesktopAudio, String> {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    in_time(&SINCE, PATIENCE, move || DesktopAudio::start(out)).await
+}
+
+/// Runs `work` on a thread of its own and gives up on it after `patience`; what
+/// it returns later is dropped. `since`: when the work that still runs began.
+async fn in_time<T: Send + 'static>(
+    since: &'static Mutex<Option<Instant>>,
+    patience: Duration,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    // It still hangs: more threads would hang too.
+    if since.lock().unwrap().get_or_insert_with(Instant::now).elapsed() >= patience {
+        return Err(NOT_YET.into());
+    }
+    let work = tokio::task::spawn_blocking(move || {
+        let result = work();
+        *since.lock().unwrap() = None;
+        result
+    });
+    match tokio::time::timeout(patience, work).await {
+        Ok(result) => result.map_err(|e| e.to_string())?,
+        Err(_) => Err(NOT_YET.into()),
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -201,5 +241,35 @@ mod imp {
             .map_err(|e| format!("Could not capture the sound: {e}"))?;
         stream.play().map_err(|e| format!("Could not capture the sound: {e}"))?;
         Ok((stream, rate))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_question_at_the_computer() {
+        static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+        let patience = Duration::from_millis(100);
+        assert_eq!(in_time(&SINCE, patience, || Ok(1)).await, Ok(1));
+        assert_eq!(in_time(&SINCE, patience, || Err::<(), _>("no sound".into())).await, Err("no sound".into()));
+
+        let (answer, asked) = std::sync::mpsc::channel::<()>();
+        let hangs = in_time(&SINCE, patience, move || {
+            let _ = asked.recv();
+            Ok(2)
+        });
+        assert_eq!(hangs.await, Err(NOT_YET.into()));
+        // Asked again meanwhile: told at once, without another thread.
+        let started = Instant::now();
+        assert_eq!(in_time(&SINCE, patience, || Ok(3)).await, Err(NOT_YET.into()));
+        assert!(started.elapsed() < patience);
+
+        answer.send(()).unwrap();
+        while SINCE.lock().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(in_time(&SINCE, patience, || Ok(4)).await, Ok(4));
     }
 }

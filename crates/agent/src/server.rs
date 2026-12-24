@@ -20,7 +20,7 @@ use crate::app_window::Windows;
 use crate::capture::{self, Shared, Source};
 use crate::input::{InputCmd, View};
 use crate::recorder::{self, MicRecorder};
-use crate::desktop_audio::DesktopAudio;
+use crate::desktop_audio::{self, DesktopAudio};
 use crate::virtual_mic::VirtualMic;
 use crate::state::{AppState, Feed, MicStatus, NewMessage, PinCheck};
 use crate::tools::Tools;
@@ -603,6 +603,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
     let (sound_tx, mut sound_rx) = mpsc::channel::<Vec<u8>>(10);
     let (print_tx, mut print_rx) = mpsc::channel::<Vec<u8>>(1);
     let mut desktop_audio: Option<DesktopAudio> = None;
+    let mut audio_starting: Option<std::pin::Pin<Box<dyn Future<Output = Result<DesktopAudio, String>> + Send>>> = None;
 
     {
         let shared = shared.clone();
@@ -658,6 +659,19 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                     Some(m) => m?,
                     None => break,
                 },
+                started = async { audio_starting.as_mut().expect("checked").await }, if audio_starting.is_some() => {
+                    audio_starting = None;
+                    let reply = match started {
+                        Ok(a) => {
+                            let (sample_rate, channels) = a.format();
+                            desktop_audio = Some(a);
+                            ServerMsg::DesktopAudio { sample_rate, channels }
+                        }
+                        Err(message) => ServerMsg::DesktopAudioError { message },
+                    };
+                    let _ = ctl_tx.send(text(&reply)).await;
+                    continue;
+                }
                 _ = tick.tick() => {
                     ticks += 1;
                     traffic.sample();
@@ -734,19 +748,14 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
                 }
                 ClientMsg::AudioStop => mic.stop(&state, session_id),
                 ClientMsg::DesktopAudioStart => {
-                    if desktop_audio.is_none() {
-                        let reply = match DesktopAudio::start(sound_tx.clone()) {
-                            Ok(a) => {
-                                let (sample_rate, channels) = a.format();
-                                desktop_audio = Some(a);
-                                ServerMsg::DesktopAudio { sample_rate, channels }
-                            }
-                            Err(message) => ServerMsg::DesktopAudioError { message },
-                        };
-                        let _ = ctl_tx.send(text(&reply)).await;
+                    if desktop_audio.is_none() && audio_starting.is_none() {
+                        audio_starting = Some(Box::pin(desktop_audio::start(sound_tx.clone())));
                     }
                 }
-                ClientMsg::DesktopAudioStop => desktop_audio = None,
+                ClientMsg::DesktopAudioStop => {
+                    audio_starting = None;
+                    desktop_audio = None;
+                }
                 ClientMsg::SetStreaming { video } => {
                     // The phone still has the last picture, so only what changed
                     // since then is sent when it resumes.
@@ -781,6 +790,7 @@ async fn session(socket: WebSocket, state: Arc<AppState>, link: Link) -> anyhow:
     }
     mic.stop(&state, session_id);
     drop(tools);
+    drop(audio_starting);
     drop(desktop_audio);
     drop(sound_tx);
     drop(session_guard);

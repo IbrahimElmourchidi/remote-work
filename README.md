@@ -41,7 +41,8 @@ Download from [Releases](../../releases), or from the latest run in
   The program is not signed, so SmartScreen warns: More info → Run anyway.
 - **macOS** (14.2 or newer): unpack `remote-work-macos-universal.zip`. The app is not
   notarized: after the first try, allow it in System Settings → Privacy & Security. Then
-  allow Remote Work under Screen Recording and Accessibility.
+  allow Remote Work under Screen Recording and Accessibility. When a phone first plays the
+  Mac's sound, the Mac asks on its own screen whether it may be recorded.
 - **Android**: install `remote-work-android.apk`.
 - **iPhone, iPad** (iOS 15 or newer): the app is not in the App Store, and iPhones only
   install apps signed for them. Sign `remote-work-ios-unsigned.ipa` with your own Apple ID

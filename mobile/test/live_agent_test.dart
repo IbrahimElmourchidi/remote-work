@@ -105,7 +105,19 @@ void main() {
     expect(again.traffic.value!.downloaded, greaterThan(1000));
     expect(again.traffic.value!.uploaded, greaterThan(100));
 
-    if (env['AGENT_SOUND'] != '0') await sound(again);
+    if (env['AGENT_SOUND'] != '0') {
+      await sound(again);
+    } else {
+      // Whether the computer has sound or first asks its user for permission:
+      // the rest goes on meanwhile.
+      again.desktopAudioStart();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final status = Completer<void>();
+      again.status.addListener(() => status.isCompleted ? null : status.complete());
+      again.getStatus();
+      await status.future.timeout(const Duration(seconds: 3), onTimeout: () => fail('starting the sound stopped everything'));
+      again.desktopAudioStop();
+    }
 
     // Background pause/resume must not drop the connection.
     again.setPaused(true);
