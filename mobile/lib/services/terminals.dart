@@ -33,7 +33,9 @@ class TerminalTab {
       onOutput: (text) {
         if (!_past) _owner._typed(this, text);
       },
-      onResize: (cols, rows, _, _) => _owner._resized(this, cols, rows),
+      onResize: (cols, rows, _, _) {
+        if (!_fitting) _owner._resized(this, cols, rows);
+      },
       onTitleChange: (t) {
         if (t.trim().isNotEmpty) this.title.value = t.trim();
       },
@@ -42,6 +44,7 @@ class TerminalTab {
       },
     );
     _decoder = _newDecoder();
+    _fit();
   }
 
   final Terminals _owner;
@@ -59,6 +62,17 @@ class TerminalTab {
   /// While writing that: programs asked the terminal things then, and must not
   /// get an answer now.
   bool _past = false;
+
+  bool _fitting = false;
+
+  /// As large as the screen before anything is written, which may be sooner than
+  /// it is shown. Programs move the cursor by lines: in another width they would
+  /// write over text that should stay.
+  void _fit() {
+    _fitting = true;
+    terminal.resize(_owner.size.$1, _owner.size.$2);
+    _fitting = false;
+  }
 
   /// Characters may be split between two messages.
   late ByteConversionSink _decoder;
@@ -273,7 +287,7 @@ class Terminals extends ChangeNotifier {
   void open() => _conn?.openTerminal(cols: size.$1, rows: size.$2);
 
   void select(TerminalTab t) {
-    _current = t;
+    _current = t.._fit();
     if (!t._attached && _conn != null) {
       t
         .._attached = true

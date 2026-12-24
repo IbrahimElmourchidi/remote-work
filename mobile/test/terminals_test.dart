@@ -194,6 +194,26 @@ void main() {
     await until(() => empty, 'the end');
   });
 
+  test('the past is written in the width it was printed for', () async {
+    final pc = await FakeComputer.start();
+    // The shell draws its prompt of two lines again: one up, then all of it.
+    // In a wider terminal it is one line, and the answer above would be gone.
+    final prompt = '${'a-long-computer-name' * 3}:~ me\$ ';
+    pc.terminals[1] = 'the answer\r\n$prompt\r\x1b[K\x1b[A$prompt';
+    pc.terminals[2] = pc.terminals[1]!;
+    final all = Terminals(pc.connect)..size = (50, 30); // as the empty view says
+    addTearDown(all.dispose);
+    await until(() => all.current != null && screen(all.current!).contains('me\$'), 'the past');
+    expect(screen(all.current!), startsWith('the answer'));
+
+    // The phone was turned while another one was shown.
+    all.current!.terminal.resize(40, 20);
+    all.select(all.byId(1)!);
+    await until(() => screen(all.current!).contains('me\$'), 'the past of the other one');
+    expect((all.current!.terminal.viewWidth, all.current!.terminal.viewHeight), (40, 20));
+    expect(screen(all.current!), startsWith('the answer'));
+  });
+
   test('uses no connection while nobody looks', () async {
     final pc = await FakeComputer.start();
     pc.terminals[1] = 'x';

@@ -9,6 +9,8 @@ while :; do
   sleep 2
 done &
 pictures=$!
+# Or its question covers the pictures.
+xcrun simctl privacy "$IPHONE" grant camera com.utanium.remoteWork || true
 code=0
 (cd mobile && flutter test integration_test -d "$IPHONE" \
   --dart-define=AGENT_PIN="$AGENT_PIN" --dart-define=AGENT_PORT="$AGENT_PORT") || code=$?
