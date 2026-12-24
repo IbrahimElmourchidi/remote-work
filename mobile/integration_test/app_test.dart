@@ -26,20 +26,28 @@ void main() {
     String? toast;
     Future<void> until(String what, bool Function() ready, {int seconds = 30}) async {
       final started = DateTime.now();
-      while (!ready()) {
+      void listen() {
         final said = find.descendant(of: find.byType(SnackBar), matching: find.byType(Text)).evaluate();
         if (said.isNotEmpty) {
           final text = (said.first.widget as Text).data;
           if (text != toast) debugPrint('The app says: $text');
           toast = text;
         }
+      }
+
+      while (!ready()) {
         if (DateTime.now().difference(started).inSeconds > seconds) fail('No $what. On the screen: ${onScreen()}');
         await tester.pump(const Duration(milliseconds: 100));
+        listen();
       }
       debugPrint('OK ${DateTime.now().difference(started).inMilliseconds} ms: $what');
-      // Pages slide in, and a tap would miss them.
-      for (var i = 0; i < 8; i++) {
+      // Pages slide in, and a tap would miss them. A slow simulator also stops for
+      // seconds when it shows the camera or keyboard for the first time.
+      final done = DateTime.now();
+      for (var smooth = 0; smooth < 8 && DateTime.now().difference(done).inSeconds < 30;) {
+        final before = DateTime.now();
         await tester.pump(const Duration(milliseconds: 100));
+        smooth = DateTime.now().difference(before).inMilliseconds < 500 ? smooth + 1 : 0;
       }
     }
 
@@ -71,16 +79,21 @@ void main() {
     }
     debugPrint(found ? 'OK found on the network' : 'NOT found on the network');
 
-    await tap(find.text('Add computer'));
-    await tap(find.text('Enter PIN instead'));
-    await until('address form', () => find.byType(TextField).evaluate().length == 3);
-    await tester.enterText(find.byType(TextField).at(0), host);
-    await tester.enterText(find.byType(TextField).at(1), '$port');
-    await tester.enterText(find.byType(TextField).at(2), pin);
-    await tester.pump();
-    await tap(find.text('Connect'));
-
-    await until('remote screen', () => find.byTooltip('Disconnect').evaluate().isNotEmpty);
+    for (var i = 1; find.byTooltip('Disconnect').evaluate().isEmpty; i++) {
+      expect(i, lessThan(4), reason: 'could not connect: $toast');
+      await until('no old message', () => find.byType(SnackBar).evaluate().isEmpty);
+      toast = null;
+      await tap(find.text('Add computer'));
+      await tap(find.text('Enter PIN instead'));
+      await until('address form', () => find.byType(TextField).evaluate().length == 3);
+      await tester.enterText(find.byType(TextField).at(0), host);
+      await tester.enterText(find.byType(TextField).at(1), '$port');
+      await tester.enterText(find.byType(TextField).at(2), pin);
+      await tester.pump();
+      await tap(find.text('Connect'));
+      await until('remote screen, or the reason why not',
+          () => find.byTooltip('Disconnect').evaluate().isNotEmpty || (toast?.startsWith('Could not') ?? false), seconds: 90);
+    }
     await until('picture of the computer', () => find.byType(CircularProgressIndicator).evaluate().isEmpty);
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 100));
@@ -93,13 +106,13 @@ void main() {
     await until('output', () => terminal().contains('sum-42'));
     await run('echo "from the computer" > rw-test-file.txt');
     // Asks this phone, which answers on the home screen.
-    await run(r'a=$("$RW" ask "Which one?" -o First -o Second); echo "answer: $a!"');
+    await run(r'a=$("$RW" ask "Which one?" -o First -o Second); echo "answer: ${a}."');
     await tester.pageBack();
 
     await tap(find.text('Second'));
     await until('answer taken', () => find.text('First').evaluate().isEmpty);
     await tap(find.text('Terminal'));
-    await until('answer on the computer', () => terminal().contains('answer: Second!'));
+    await until('answer on the computer', () => terminal().contains('answer: Second.'));
     await tester.pageBack();
 
     await tap(find.text('Files'));
@@ -120,5 +133,5 @@ void main() {
     expect(store.devices.single.token, isNotEmpty);
     expect(store.devices.single.features, containsAll(['terminal', 'files']));
     await SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
-  }, skip: pin.isEmpty, timeout: const Timeout(Duration(minutes: 6)));
+  }, skip: pin.isEmpty, timeout: const Timeout(Duration(minutes: 12)));
 }

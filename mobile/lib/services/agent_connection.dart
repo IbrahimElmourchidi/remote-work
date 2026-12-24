@@ -249,13 +249,19 @@ class AgentConnection {
 
   /// [key] is the one-time secret from the QR code; it also works over the internet.
   /// [tls] is the certificate's fingerprint from there.
-  static Future<AgentConnection> pair(Endpoint endpoint, {required String pin, String? key, String? tls}) async {
+  static Future<AgentConnection> pair(
+    Endpoint endpoint, {
+    required String pin,
+    String? key,
+    String? tls,
+    Duration lanTimeout = const Duration(seconds: 4),
+  }) async {
     return _open(endpoint, {
       't': 'pair',
       'pin': pin.trim(),
       'client_name': await _clientName(),
       'key': ?key,
-    }, tls: tls);
+    }, tls: tls, lanTimeout: lanTimeout);
   }
 
   /// [tools] = without the screen: terminals, files, status.

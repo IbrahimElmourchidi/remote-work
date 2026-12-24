@@ -286,12 +286,21 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _pair(PairingCode code) async {
+    final internet = code.publicHost != null && code.key != null;
     final conn = await _withProgress('Pairing…', () async {
       try {
-        return await AgentConnection.pair(lanEndpoint(code.host, code.port), pin: code.pin, key: code.key, tls: code.tls);
+        return await AgentConnection.pair(
+          lanEndpoint(code.host, code.port),
+          pin: code.pin,
+          key: code.key,
+          tls: code.tls,
+          // With no other way in there is no hurry: an iPhone first asks whether
+          // the app may use the network.
+          lanTimeout: Duration(seconds: internet ? 4 : 12),
+        );
       } on AgentUnreachableException {
         // Phone on mobile data or another Wi-Fi: use the internet address from the QR code.
-        if (code.publicHost == null || code.key == null) rethrow;
+        if (!internet) rethrow;
         return AgentConnection.pair(internetEndpoint(code.publicHost!), pin: '', key: code.key);
       }
     });
