@@ -127,9 +127,10 @@ class MessageHub extends ChangeNotifier {
   Future<void> setBackground(bool on) async {
     _background = on;
     await _prefs.setBool('background_messages', on);
-    if (on) await BackgroundKeeper.askBatteryExemption();
     _updateKeeper();
     notifyListeners();
+    // Last: Android asks in a window of its own, which may be left unanswered.
+    if (on) await BackgroundKeeper.askBatteryExemption();
   }
 
   /// Questions that still wait stay.

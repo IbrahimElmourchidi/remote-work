@@ -6,10 +6,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:remote_work/models/computer.dart';
 import 'package:remote_work/models/device.dart';
 import 'package:remote_work/services/device_store.dart';
 import 'package:remote_work/services/discovery.dart';
 import 'package:remote_work/services/message_hub.dart';
+import 'package:remote_work/services/notifier.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeComputer {
@@ -165,5 +167,16 @@ void main() {
     pc.send({'t': 'answered', 'id': 3, 'answer': 'Yes'});
     await until(() => !hub.messages.single.open, 'the end');
     expect(shown.length, 3, reason: 'that is no news');
+  });
+
+  test('a question too long for a notification says that there is more', () {
+    HubMessage message(String body, {Ask? ask}) =>
+        HubMessage(deviceId: 'pc', deviceName: 'Desk', id: 1, title: 'Claude wants to run a command', body: body, ts: 0, ask: ask);
+    const ask = Ask(options: ['Allow', 'Deny']);
+    expect(Notifier.textOf(message('ls', ask: ask)), 'ls');
+    expect(Notifier.textOf(message('x' * 600, ask: ask)), startsWith('⚠ Long.'));
+    expect(Notifier.textOf(message('line\n' * 12, ask: ask)), endsWith('line\n'));
+    expect(Notifier.textOf(message('line\n' * 12, ask: ask)), startsWith('⚠ Long.'));
+    expect(Notifier.textOf(message('x' * 600)), 'x' * 600, reason: 'nothing to answer');
   });
 }

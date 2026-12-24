@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
@@ -119,13 +120,22 @@ class Notifier {
     ];
   }
 
+  /// What the notification says under the title. It has room for about ten
+  /// lines, and nobody should allow something without knowing that there is more.
+  @visibleForTesting
+  static String textOf(HubMessage m) {
+    final lines = m.body.split('\n').fold(0, (n, line) => n + 1 + line.length ~/ 45);
+    return m.ask != null && lines > 9 ? '⚠ Long. Tap to read all of it before you answer.\n${m.body}' : m.body;
+  }
+
   static Future<void> show(HubMessage m) async {
     final picture = m.image == null ? null : FilePathAndroidBitmap(m.image!);
     final question = m.ask != null;
+    final text = textOf(m);
     await _plugin.show(
       id: _id(m),
       title: m.title,
-      body: m.body.isEmpty ? null : m.body,
+      body: text.isEmpty ? null : text,
       payload: jsonEncode({'d': m.deviceId, 'id': m.id, 'options': ?m.ask?.options}),
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
@@ -140,10 +150,10 @@ class Notifier {
           groupKey: 'rw.${m.deviceId}',
           largeIcon: picture,
           styleInformation: picture != null
-              ? BigPictureStyleInformation(picture, hideExpandedLargeIcon: true, summaryText: m.body.isEmpty ? null : m.body)
-              : m.body.isEmpty
+              ? BigPictureStyleInformation(picture, hideExpandedLargeIcon: true, summaryText: text.isEmpty ? null : text)
+              : text.isEmpty
                   ? null
-                  : BigTextStyleInformation(m.body),
+                  : BigTextStyleInformation(text),
           when: m.ts,
           showWhen: true,
           actions: _buttons(m),
@@ -196,10 +206,36 @@ class BackgroundKeeper {
     );
   }
 
-  static Future<void> show(String text) async {
-    if (!Platform.isAndroid) return;
-    _init();
-    if (await FlutterForegroundTask.isRunningService) {
+  /// What the notification should say; `null` = not wanted.
+  static String? _wanted;
+  static bool _busy = false;
+
+  static Future<void> show(String text) => _change(text);
+  static Future<void> stop() => _change(null);
+
+  /// One change at a time: starting takes a moment, and what is asked for
+  /// meanwhile would get lost.
+  static Future<void> _change(String? text) async {
+    _wanted = text;
+    if (!Platform.isAndroid || _busy) return;
+    _busy = true;
+    try {
+      _init();
+      String? done;
+      do {
+        done = _wanted;
+        await _apply(done);
+      } while (done != _wanted);
+    } finally {
+      _busy = false;
+    }
+  }
+
+  static Future<void> _apply(String? text) async {
+    final running = await FlutterForegroundTask.isRunningService;
+    if (text == null) {
+      if (running) await FlutterForegroundTask.stopService();
+    } else if (running) {
       await FlutterForegroundTask.updateService(notificationTitle: 'Remote Work', notificationText: text);
     } else {
       await FlutterForegroundTask.startService(
@@ -207,14 +243,6 @@ class BackgroundKeeper {
         notificationTitle: 'Remote Work',
         notificationText: text,
       );
-    }
-  }
-
-  static Future<void> stop() async {
-    if (!Platform.isAndroid) return;
-    _init();
-    if (await FlutterForegroundTask.isRunningService) {
-      await FlutterForegroundTask.stopService();
     }
   }
 
