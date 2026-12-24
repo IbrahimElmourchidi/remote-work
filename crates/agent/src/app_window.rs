@@ -291,6 +291,17 @@ mod imp {
             Ok(false)
         }
 
+        /// The program whose window has the keyboard.
+        pub fn active_app(&self) -> Result<String, String> {
+            let read = || -> XResult<String> {
+                let active = self.prop32(self.root, self.atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW)?;
+                let Some(&w) = active.first().filter(|w| **w != x11rb::NONE) else { return Ok(String::new()) };
+                let class = self.text(w, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())?;
+                Ok(class.split('\0').nth(1).unwrap_or("").to_string())
+            };
+            read().map_err(|e| e.to_string())
+        }
+
         fn is_active(&self, id: Window) -> XResult<bool> {
             // Fails when the window is closed, also while its dialog is still there.
             if self.conn.get_window_attributes(id)?.reply()?.map_state != MapState::VIEWABLE {

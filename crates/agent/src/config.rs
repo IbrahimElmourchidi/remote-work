@@ -137,6 +137,11 @@ impl Config {
         self.clients.iter().find(|c| constant_time_eq(c.token_sha256.as_bytes(), h.as_bytes()))
     }
 
+    /// Unix seconds.
+    pub fn paired_at(&self, token_sha256: &str) -> Option<u64> {
+        self.clients.iter().find(|c| c.token_sha256 == token_sha256).map(|c| c.paired_at)
+    }
+
     pub fn is_paired(&self, token_sha256: &str) -> bool {
         self.clients.iter().any(|c| c.token_sha256 == token_sha256)
     }

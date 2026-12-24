@@ -14,6 +14,7 @@ pub fn set(on: bool) -> Result<(), String> {
     if on { imp::enable(&this_program()?) } else { imp::disable() }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn save(path: &Path, content: &[u8]) -> Result<(), String> {
     let write = || {
         std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
@@ -22,6 +23,7 @@ fn save(path: &Path, content: &[u8]) -> Result<(), String> {
     write().map_err(|e: std::io::Error| format!("{}: {e}", path.display()))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn remove(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),

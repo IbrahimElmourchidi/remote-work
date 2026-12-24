@@ -122,7 +122,7 @@ pub fn macs() -> Vec<String> {
     cards.sort_by_key(|(_, ip)| Some(*ip) != main);
     for (name, ip) in cards {
         // Bridges of containers and virtual machines can't wake anything.
-        if ip.is_loopback() || !ip.is_ipv4() || ["docker", "veth", "br-", "virbr", "tun", "tap"].iter().any(|p| name.starts_with(p)) {
+        if ip.is_loopback() || !ip.is_ipv4() || crate::net::is_virtual(&name) || name.starts_with("tun") || name.starts_with("tap") {
             continue;
         }
         if let Ok(Some(mac)) = mac_address::mac_address_by_name(&name) {

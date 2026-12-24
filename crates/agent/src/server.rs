@@ -451,8 +451,17 @@ async fn notify_session(
     // Subscribe before reading the backlog so nothing falls in between;
     // the phone ignores ids it has already shown.
     let mut live = state.notify_tx.subscribe();
-    sink.send(text(&ServerMsg::OpenQuestions { ids: state.open_questions() })).await?;
+    let open = state.open_questions();
+    sink.send(text(&ServerMsg::OpenQuestions { ids: open.clone() })).await?;
+    // What was sent before a phone was paired is no news for it.
+    let since = match after {
+        0 => state.config.lock().unwrap().paired_at(token_sha256).unwrap_or(0) * 1000,
+        _ => 0,
+    };
     for n in state.notifications_after(after) {
+        if n.ts < since && !open.contains(&n.id) {
+            continue;
+        }
         sink.send(text(&ServerMsg::Notification(n))).await?;
     }
     let mut internet_host = state.internet_host.subscribe();

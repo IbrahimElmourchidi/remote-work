@@ -184,6 +184,19 @@ fn press(state: &AppState, view: View, (key, modifier): (NamedKey, Modifier)) {
 /// Copies what is selected on the computer and returns it.
 fn copy_selected(state: &AppState, view: View) -> Result<Option<String>, String> {
     let before = state.clipboard.get()?;
+    #[cfg(target_os = "linux")]
+    match crate::clipboard::latest() {
+        crate::clipboard::Latest::Selected => {
+            if let Some(selected) = state.clipboard.selected() {
+                state.clipboard.copy(selected.clone())?;
+                return Ok(Some(selected));
+            }
+        }
+        crate::clipboard::Latest::Copied => return Ok(before),
+        // A terminal would have told; it takes the shortcut for typing.
+        crate::clipboard::Latest::Unknown if terminal_in_front() => return Ok(before),
+        crate::clipboard::Latest::Unknown => {}
+    }
     // Linux: Ctrl+C would stop the program in a terminal.
     press(state, view, if cfg!(target_os = "linux") {
         (NamedKey::Insert, Modifier::Ctrl)
@@ -197,12 +210,16 @@ fn copy_selected(state: &AppState, view: View) -> Result<Option<String>, String>
             return Ok(now);
         }
     }
-    // The program did not react: X11 also knows what is marked.
-    if let Some(selected) = state.clipboard.selected() {
-        state.clipboard.set(selected.clone())?;
-        return Ok(Some(selected));
-    }
     Ok(before)
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_in_front() -> bool {
+    const TERMINALS: [&str; 12] = [
+        "term", "konsole", "kitty", "alacritty", "tilix", "urxvt", "rxvt", "foot", "ghostty", "guake", "tilda", "ptyxis",
+    ];
+    let app = Windows::connect().and_then(|w| w.active_app()).unwrap_or_default().to_lowercase();
+    app == "st" || TERMINALS.iter().any(|t| app.contains(t))
 }
 
 /// Returns the name of what is watched now.
