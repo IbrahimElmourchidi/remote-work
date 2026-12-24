@@ -43,6 +43,12 @@ Download from [Releases](../../releases), or from the latest run in
   notarized: after the first try, allow it in System Settings → Privacy & Security. Then
   allow Remote Work under Screen Recording and Accessibility.
 - **Android**: install `remote-work-android.apk`.
+- **iPhone, iPad** (iOS 15 or newer): the app is not in the App Store, and iPhones only
+  install apps signed for them. Sign `remote-work-ios-unsigned.ipa` with your own Apple ID
+  and install it with [Sideloadly](https://sideloadly.io) or
+  [AltStore](https://altstore.io); with a free Apple ID this has to be repeated every 7
+  days. Messages and questions arrive while the app is open. So far it has been tested on
+  a simulated iPhone only.
 
 Open the program on the computer and scan its QR code with the phone app (or tap
 the computer under "Nearby" and enter the PIN). The phone stores a token, so
@@ -266,15 +272,23 @@ A keyboard connected to the phone works too, with its shortcuts.
 ## Test against a live agent
 
 ```bash
-AGENT_PIN=123456 flutter test test/live_agent_test.dart   # inside mobile/; needs target/debug/rw
+# Inside mobile/. The connection, without the app's screens; needs target/debug/rw:
+AGENT_PIN=123456 flutter test test/live_agent_test.dart
+# The whole app on a phone or simulator; the file tells what the agent needs:
+flutter test integration_test -d <device> --dart-define=AGENT_PIN=123456 --dart-define=AGENT_HOST=192.168.1.20
 ```
+
+GitHub Actions does both with the finished packages: the first on Linux, Windows and
+macOS, the second on a simulated iPhone, of which it keeps a film (`ios-test`).
 
 ## Releases
 
-Every push builds all platforms; a version tag also prepares a draft release:
+Every push to `main` and every pull request builds and tests all platforms; "Run workflow"
+under Actions does it for any branch. A version tag also prepares a draft release. Use the
+version in `Cargo.toml`, `crates/*/Cargo.toml` and `mobile/pubspec.yaml`:
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 Phones can update from one APK to the next only while all are signed with the same key.

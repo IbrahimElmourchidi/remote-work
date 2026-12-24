@@ -4,3 +4,6 @@ target/
 .DS_Store
 .idea/
 *.iml
+# Made by the test scripts in .github
+/live/
+/package/

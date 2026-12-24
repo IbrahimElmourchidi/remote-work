@@ -4,7 +4,7 @@ members = ["crates/protocol", "crates/agent"]
 
 [workspace.package]
 edition = "2021"
-version = "0.1.0"
+version = "0.2.0"
 
 [profile.release]
 opt-level = 3

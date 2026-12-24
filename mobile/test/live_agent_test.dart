@@ -1,7 +1,7 @@
 // Talks to a real agent. Skipped unless AGENT_PIN is set:
 //   AGENT_PIN=123456 flutter test test/live_agent_test.dart
-// (AGENT_HOST defaults to 127.0.0.1, AGENT_PORT to 47800; AGENT_SOUND=0 leaves
-// out the part that plays something.)
+// (AGENT_HOST defaults to 127.0.0.1, AGENT_PORT to 47800, AGENT_RW to the debug
+// build of `rw`; AGENT_SOUND=0 leaves out the part that plays something.)
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -14,6 +14,8 @@ import 'package:remote_work/models/device.dart';
 import 'package:remote_work/models/quality.dart';
 import 'package:remote_work/services/agent_connection.dart';
 import 'package:remote_work/services/computer_client.dart';
+
+final rwPath = Platform.environment['AGENT_RW'] ?? '../target/debug/rw';
 
 void main() {
   final env = Platform.environment;
@@ -157,9 +159,9 @@ Future<void> tools(AgentConnection c) async {
   final sub = c.terminalOutput.listen((o) => printed.write(utf8.decode(o.$2, allowMalformed: true)));
   c.openTerminal(cols: 60, rows: 20);
   final id = (await opened.timeout(patience)).id;
-  c.writeTerminal(id, utf8.encode(r'echo "sum: $((40+2))"; exit' '\r'));
+  c.writeTerminal(id, utf8.encode(Platform.isWindows ? 'set /a 40+2 & exit\r' : r'echo "sum: $((40+2))"; exit' '\r'));
   expect(await c.terminalClosed.first.timeout(patience), id);
-  expect('$printed', contains('sum: 42'));
+  expect('$printed', contains(Platform.isWindows ? '42' : 'sum: 42'));
   await sub.cancel();
 
   final dir = await Directory.systemTemp.createTemp('rw-live');
@@ -184,7 +186,7 @@ Future<void> tools(AgentConnection c) async {
 /// and reconnecting with the last id replays nothing. Questions get answers.
 Future<void> messages(AgentConnection conn, Endpoint agent, int port) async {
   Future<void> rw(String title) async {
-    final r = await Process.run('../target/debug/rw', ['notify', title, 'body'],
+    final r = await Process.run(rwPath, ['notify', title, 'body'],
         environment: {'REMOTE_WORK_PORT': '$port'});
     expect(r.exitCode, 0, reason: '${r.stderr}');
   }
@@ -200,7 +202,7 @@ Future<void> messages(AgentConnection conn, Endpoint agent, int port) async {
   expect(got.skip(got.length - 2).map((n) => n.title), ['offline message', 'live message']);
   final before = got.length;
 
-  final asking = Process.run('../target/debug/rw', ['ask', 'Which one?', '-o', 'First', '-o', 'Second'],
+  final asking = Process.run(rwPath, ['ask', 'Which one?', '-o', 'First', '-o', 'Second'],
       environment: {'REMOTE_WORK_PORT': '$port'});
   while (got.length == before) {
     await Future<void>.delayed(const Duration(milliseconds: 50));
