@@ -183,7 +183,7 @@ jobs:
             libgbm1 libegl1 libxkbcommon0 libxcb-randr0 libxcb-shm0 libdbus-1-3
       - run: flutter pub get --enforce-lockfile
         working-directory: mobile
-      - run: .github/live-test.sh
+      - run: bash .github/live-test.sh
       - if: always()
         run: cat live/agent.log
 
@@ -215,7 +215,7 @@ jobs:
           xcrun simctl boot "$iphone"
           xcrun simctl bootstatus "$iphone" -b
       - name: Use the app on it
-        run: .github/ios-test.sh
+        run: bash .github/ios-test.sh
       - if: always()
         uses: actions/upload-artifact@v7
         with:
